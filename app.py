@@ -245,6 +245,42 @@ def p_model(m, market, value, handicap):
     return None
 
 
+def model_ht(minute, gh, ga, m):
+    """Resttore bis zur Pause: gleiches Tempo/Anteil wie das Live-Modell, nur bis Minute 47."""
+    minute = max(1, min(minute, 46))
+    cum = lambda t: t + 0.3 * t * t / 90
+    frac = max(0.0, (cum(47) - cum(minute)) / cum(95))
+    lam = LIGA_TORE * frac * m["tempo"]
+    sh = m["lh"] / m["lam"] if m["lam"] else 0.53
+    lh, la = lam * sh, lam * (1 - sh)
+    o = outcome(lh, la, gh, ga)
+    return {"lh": lh, "la": la, "lam": lam, "o": o, "g": gh + ga, "p0": o["tot"][0]}
+
+
+HT_RX = r"1st half|first half|half ?time|halftime|1st-half"
+
+
+def is_ht(name):
+    n = norm(name)
+    return bool(re.search(HT_RX, n)) and not re.search(r"2nd|second", n)
+
+
+def ht_plain(name):
+    """1.-HZ-Markt -> gleichwertiger Name fürs Ganzspiel-Modell."""
+    n = norm(name)
+    if re.search(r"team|corner|card|asian|exact|correct|handicap|odd/even|\bht/ft\b|half time/full time|full ?time", n):
+        return None
+    if re.search(r"both teams", n):
+        return "Both Teams Score"
+    if re.search(r"double", n):
+        return "Double Chance"
+    if re.search(r"over/under|goals|total", n):
+        return "Over/Under"
+    if re.search(r"winner|result|1x2", n):
+        return "Match Winner"
+    return None
+
+
 # ---------------- Auswertung ----------------
 NAMES = {"home": "1 (Heim)", "draw": "X", "away": "2 (Auswärts)", "home/draw": "1X", "draw/away": "X2", "home/away": "12", "yes": "Ja", "no": "Nein", "over": "Über", "under": "Unter"}
 MARKET_DE = [(r"fulltime result|match winner", "Endergebnis 1X2"), (r"double", "Doppelte Chance"), (r"both teams", "Beide treffen"),
@@ -264,7 +300,7 @@ def label(value, handicap):
     return f"{base} {de(fnum(handicap), 1)}" if handicap not in (None, "") and fnum(handicap) is not None else base
 
 
-def judge(t, minute):
+def judge(t, minute, ht=False):
     r, y, g = [], [], []
     q = t["q"]
     if Q_MIN <= q <= Q_MAX:
@@ -283,7 +319,14 @@ def judge(t, minute):
         y.append(f"Marge {de(t['margin'], 1)} % etwas teuer")
     else:
         g.append(f"Marge {de(t['margin'], 1)} % ok")
-    if minute >= MIN_STOP:
+    if ht:
+        if minute >= 42:
+            r.append(f"Minute {minute} – kurz vor der Pause")
+        elif minute < 20:
+            y.append(f"Minute {minute} – 1. HZ erst ab Minute 20")
+        else:
+            g.append(f"Minute {minute} passt für 1. HZ")
+    elif minute >= MIN_STOP:
         r.append(f"Minute {minute} – letzte 5 Minuten")
     elif minute < MIN_FROM:
         y.append(f"Minute {minute} – erst ab 55")
@@ -315,14 +358,22 @@ def judge(t, minute):
     return lvl, r + y, g
 
 
-def analyse(odds_resp, m, minute, pin=None):
+def analyse(odds_resp, m, minute, pin=None, m_ht=None):
     tips = []
     if not odds_resp:
         return tips
     for bet in odds_resp[0].get("odds", []):
         name = bet.get("name", "")
-        if not re.search(r"fulltime result|match winner|double|both teams|over/under|match goals", norm(name)) or re.search(r"half|team|corner|card|asian|1st|2nd", norm(name)):
+        hz = is_ht(name)
+        if hz:
+            plain = ht_plain(name)
+            if m_ht is None or plain is None:
+                continue
+        elif not re.search(r"fulltime result|match winner|double|both teams|over/under|match goals", norm(name)) or re.search(r"half|team|corner|card|asian|1st|2nd", norm(name)):
             continue
+        else:
+            plain = name
+        mm = m_ht if hz else m
         vals = [v for v in bet.get("values", []) if not v.get("suspended") and fnum(v.get("odd")) and fnum(v.get("odd")) > 1]
         # nach Linie gruppieren (Über/Unter 2,5 …)
         groups = {}
@@ -331,22 +382,22 @@ def analyse(odds_resp, m, minute, pin=None):
         for hcp, grp in groups.items():
             qs = [fnum(v["odd"]) for v in grp]
             s = sum(1 / q for q in qs)
-            dc = re.search(r"double", norm(name)) is not None
+            dc = re.search(r"double", norm(plain)) is not None
             full = (len(grp) >= 3 and dc and 1.85 < s < 2.7) or (not dc and len(grp) >= 2 and 0.95 < s < 1.4)
             base = s / 2 if dc else s
             for v in grp:
                 q = fnum(v["odd"])
                 p_mk = (1 / q) / base if full else (1 / q) / 1.06
-                pm = p_model(m, name, v["value"], v.get("handicap"))
+                pm = p_model(mm, plain, v["value"], v.get("handicap"))
                 lab = label(v["value"], v.get("handicap"))
-                mkt = market_de(name)
-                pin_p = pin.get((mkt, lab)) if pin else None
+                mkt = ("1. HZ " if hz else "") + market_de(plain)
+                pin_p = pin.get((mkt, lab)) if pin and not hz else None
                 t = {"markt": mkt, "auswahl": lab, "q": q, "margin": (base - 1) * 100 if full else None,
                      "p_market": p_mk, "p_model": pm, "value": (pm * q - 1) * 100 if pm is not None else None,
-                     "pin_value": (pin_p * q - 1) * 100 if pin_p else None, "main": v.get("main")}
+                     "pin_value": (pin_p * q - 1) * 100 if pin_p else None, "main": v.get("main"), "hz": hz}
                 if q < Q_HIDE:
                     continue
-                t["lvl"], t["why_bad"], t["why_good"] = judge(t, minute)
+                t["lvl"], t["why_bad"], t["why_good"] = judge(t, minute, hz)
                 tips.append(t)
     order = {"go": 0, "small": 1, "no": 2}
     tips.sort(key=lambda t: (order[t["lvl"]], -(t["value"] if t["value"] is not None else -99), abs(t["q"] - 1.57)))
@@ -482,6 +533,49 @@ def tip_card(t, k, bank, qlab="Live-Quote"):
     )
 
 
+def over_p(mm, line):
+    k = math.floor(line - mm["g"])
+    return 1.0 if k < 0 else 1 - sum(mm["o"]["tot"][: k + 1])
+
+
+def ht_card(mh, home, away, live_min=None):
+    o = mh["o"]
+    p1 = 1 - mh["p0"]
+    nh = mh["lh"] / mh["lam"] * p1 * 100 if mh["lam"] else 0
+    na = mh["la"] / mh["lam"] * p1 * 100 if mh["lam"] else 0
+    if live_min is None:
+        regel = "Regel: 1.-HZ-Wetten live erst ab Minute 20 prüfen, ab Minute 42 nicht mehr."
+        big_txt = "Chance auf mindestens 1 Tor in der 1. Halbzeit"
+    else:
+        regel = ("🟢 Fenster offen (Minute 20–41)" if 20 <= live_min < 42 else
+                 "🔴 Zu spät – ab Minute 42 keine 1.-HZ-Wette" if live_min >= 42 else
+                 f"🟡 Noch {20 - live_min} Min. warten – 1. HZ erst ab Minute 20")
+        big_txt = "Chance auf noch ein Tor bis zur Pause"
+    return ('<div class="wr-card" style="border-top:4px solid var(--acc)">'
+            '<div class="wr-h2" style="margin-top:0">⏱️ 1. Halbzeit</div>'
+            f'<div class="wr-big">{de(p1 * 100, 0)} %</div>'
+            f'<div class="wr-small">{big_txt} · faire Quote {de(1 / p1) if p1 > 0.01 else "–"}</div>'
+            '<div class="wr-kpis">'
+            f'<div><span>Erwartete Tore bis Pause</span><b>{de(mh["lam"], 2)}</b></div>'
+            f'<div><span>HZ 1 / X / 2</span><b>{de(o["pH"] * 100, 0)} / {de(o["pD"] * 100, 0)} / {de(o["pA"] * 100, 0)} %</b></div>'
+            f'<div><span>HZ Über 0,5 / 1,5</span><b>{de(over_p(mh, 0.5) * 100, 0)} / {de(over_p(mh, 1.5) * 100, 0)} %</b></div>'
+            f'<div><span>HZ Beide treffen</span><b>{de(o["btts"] * 100, 0)} %</b></div>'
+            '</div>'
+            f'<div class="wr-bar"><i style="width:{nh:.1f}%;background:var(--h)"></i><i style="width:{mh["p0"] * 100:.1f}%;background:var(--line)"></i><i style="width:{na:.1f}%;background:var(--a)"></i></div>'
+            f'<div class="wr-small">Nächstes Tor vor der Pause: {H(home)} {de(nh, 0)} % · keins {de(mh["p0"] * 100, 0)} % · {H(away)} {de(na, 0)} %</div>'
+            f'<p class="wr-small"><b>{H(regel)}</b></p></div>')
+
+
+def rank_block(title, tips, bank, qlab=lambda t: "Live-Quote", empty="Kein Tipp erfüllt deine Regeln – auslassen.", sub=""):
+    good = [t for t in tips if t["lvl"] != "no"]
+    no = [t for t in tips if t["lvl"] == "no"]
+    head = f'<div class="wr-h2">{title}</div>' + sub + (f'<div class="wr-status bad">{empty}</div>' if not good else "")
+    st.markdown(head + "".join(tip_card(t, k, bank, qlab(t)) for k, t in enumerate(good[:8], 1)), unsafe_allow_html=True)
+    if no:
+        with st.expander(f"🔴 {len(no)}× Finger weg anzeigen – {title}"):
+            st.markdown("".join(tip_card(t, 0, bank, qlab(t)) for t in no), unsafe_allow_html=True)
+
+
 def ui():
     st.markdown(CSS, unsafe_allow_html=True)
     st.markdown('<div class="wr-title">⚽ Live-Analyse</div><p class="wr-lead">Live-Spiele, Statistik und Quoten – automatisch, mit Ampel nach deinen Regeln.</p>', unsafe_allow_html=True)
@@ -579,6 +673,11 @@ def live_tab(bank):
         f'<div class="wr-bar"><i style="width:{nh:.1f}%;background:var(--h)"></i><i style="width:{m["p0"] * 100:.1f}%;background:var(--line)"></i><i style="width:{na:.1f}%;background:var(--a)"></i></div>'
         f'<div class="wr-small">Nächstes Tor: {H(home)} {de(nh, 0)} % · kein Tor {de(m["p0"] * 100, 0)} % · {H(away)} {de(na, 0)} %</div>'
         '</div>', unsafe_allow_html=True)
+    short = f["fixture"]["status"].get("short")
+    first_half = short == "1H" or (short in (None, "LIVE") and minute <= 45)
+    mh = model_ht(minute, gh, ga, m) if first_half else None
+    if mh:
+        st.markdown(ht_card(mh, home, away, minute), unsafe_allow_html=True)
 
     keys = [("Ball Possession", "Ballbesitz %", 0), ("expected_goals", "xG", 2), ("Shots on Goal", "Schüsse aufs Tor", 0), ("Total Shots", "Schüsse", 0),
             ("Corner Kicks", "Ecken", 0), ("Dangerous Attacks", "Gefährl. Angriffe", 0), ("Yellow Cards", "Gelb", 0), ("Red Cards", "Rot", 0)]
@@ -595,17 +694,14 @@ def live_tab(bank):
     notes = f'<p class="wr-small">{H(" · ".join(m["notes"]))}</p>' if m["notes"] else ""
     st.markdown(f'<div class="wr-h2">Wer ist besser?</div><div class="wr-card">{rows or "Keine Statistik für dieses Spiel."}{notes}</div>', unsafe_allow_html=True)
 
-    tips = analyse(od, m, minute, pin)
+    tips = analyse(od, m, minute, pin, mh)
     if not od:
         st.markdown('<div class="wr-status bad">Für dieses Spiel gibt es gerade keine Live-Quoten (Markt gesperrt oder Liga nicht abgedeckt). Die Prognose oben gilt trotzdem.</div>', unsafe_allow_html=True)
         return
-    good = [t for t in tips if t["lvl"] != "no"]
-    no = [t for t in tips if t["lvl"] == "no"]
-    head = '<div class="wr-h2">Rangliste</div>' + ('<div class="wr-status bad">Kein Tipp erfüllt deine Regeln – auslassen.</div>' if not good else "")
-    st.markdown(head + "".join(tip_card(t, k, bank) for k, t in enumerate(good[:8], 1)), unsafe_allow_html=True)
-    if no:
-        with st.expander(f"🔴 {len(no)}× Finger weg anzeigen"):
-            st.markdown("".join(tip_card(t, 0, bank) for t in no), unsafe_allow_html=True)
+    hz_tips = [t for t in tips if t.get("hz")]
+    if mh:
+        rank_block("1. Halbzeit – Rangliste", hz_tips, bank, empty="Keine 1.-HZ-Quote erfüllt deine Regeln." if hz_tips else "Gerade keine 1.-HZ-Quoten im Angebot.")
+    rank_block("Rangliste (ganzes Spiel)" if mh else "Rangliste", [t for t in tips if not t.get("hz")], bank)
     st.markdown('<p class="wr-small">Quote vor dem Setzen in deiner App prüfen. Die Statistik-Chance ist ein Modell, keine Garantie. Wetten ab 18.</p>', unsafe_allow_html=True)
 
 
@@ -647,6 +743,22 @@ def injuries(fid):
     return af_get("/injuries", fixture=fid)
 
 
+HT_SHARE = 0.44   # ca. 44 % aller Tore fallen in der 1. Halbzeit
+
+
+def ht_share(team, kind):
+    """Anteil der Tore (geschossen/kassiert) in Minute 0–45 laut Saison, sonst None."""
+    try:
+        mins = team["league"]["goals"][kind]["minute"]
+    except (KeyError, TypeError):
+        return None
+    tot = [fnum((v or {}).get("total")) or 0 for v in (mins or {}).values()]
+    first = [fnum((mins.get(k) or {}).get("total")) or 0 for k in ("0-15", "16-30", "31-45")]
+    if sum(tot) < 6:
+        return None
+    return min(max(sum(first) / sum(tot), 0.25), 0.65)
+
+
 def pre_model(pred):
     """Erwartete Tore aus den Saison-Schnitten: Heim zu Hause, Gast auswärts."""
     def avg(team, kind, where):
@@ -664,7 +776,29 @@ def pre_model(pred):
     la = ((af if af else base * 0.9) + (ha if ha else base * 0.9)) / 2
     lh, la = min(max(lh, 0.2), 4.0), min(max(la, 0.2), 4.0)
     o = outcome(lh, la, 0, 0)
-    return {"lh": lh, "la": la, "lam": lh + la, "o": o, "g": 0, "p0": o["tot"][0], "known": all(x is not None for x in (hf, ha, af, aa))}
+    def mix(a, b):
+        xs = [x for x in (a, b) if x is not None]
+        return (sum(xs) / len(xs) * 0.7 + HT_SHARE * 0.3) if xs else HT_SHARE
+    sh_h, sh_a = mix(ht_share(th, "for"), ht_share(ta, "against")), mix(ht_share(ta, "for"), ht_share(th, "against"))
+    lh1, la1 = lh * sh_h, la * sh_a
+    o1 = outcome(lh1, la1, 0, 0)
+    ht = {"lh": lh1, "la": la1, "lam": lh1 + la1, "o": o1, "g": 0, "p0": o1["tot"][0], "share": (lh1 + la1) / (lh + la)}
+    return {"lh": lh, "la": la, "lam": lh + la, "o": o, "g": 0, "p0": o["tot"][0], "ht": ht,
+            "known": all(x is not None for x in (hf, ha, af, aa))}
+
+
+PLAIN_KEY = {"Over/Under": "goals over/under", "Match Winner": "match winner", "Both Teams Score": "both teams score", "Double Chance": "double chance"}
+
+
+def pre_kind(bname):
+    """-> (Schlüssel aus PRE_MARKETS, ist 1. HZ) oder (None, False)."""
+    if bname in PRE_MARKETS:
+        return bname, False
+    if is_ht(bname):
+        p = ht_plain(bname)
+        if p:
+            return PLAIN_KEY[p], True
+    return None, False
 
 
 def pre_sel(bet, value):
@@ -679,13 +813,15 @@ def pre_sel(bet, value):
 
 
 def pre_analyse(books, m):
+    m1 = m.get("ht")
     """Pro Buchmacher Marge + faire Chance, dann Konsens (Schnitt aller Buchmacher) und beste Quote."""
     sel = {}   # (markt, auswahl) -> dict
     for bk in books:
         for bet in bk.get("bets", []):
-            bname = norm(bet.get("name", ""))
-            if bname not in PRE_MARKETS:
+            pk, hz = pre_kind(norm(bet.get("name", "")))
+            if pk is None or (hz and m1 is None):
                 continue
+            bname = pk
             groups = {}
             for v in bet.get("values", []):
                 q = fnum(v.get("odd"))
@@ -705,7 +841,8 @@ def pre_analyse(books, m):
                 margin = (s / norm_sum - 1) * 100
                 for aus, line, raw, q in vals:
                     fair = (1 / q) / s * norm_sum
-                    d = sel.setdefault((PRE_MARKETS[bname], aus), {"fairs": [], "best": 0, "book": "", "margin": None, "bet": bname, "raw": raw, "line": line})
+                    mk_lab = ("1. HZ " if hz else "") + PRE_MARKETS[bname]
+                    d = sel.setdefault((mk_lab, aus), {"fairs": [], "best": 0, "book": "", "margin": None, "bet": bname, "raw": raw, "line": line, "hz": hz})
                     d["fairs"].append(fair)
                     if q > d["best"]:
                         d.update(best=q, book=bk.get("name", ""), margin=margin)
@@ -717,10 +854,10 @@ def pre_analyse(books, m):
         p_mkt = sum(d["fairs"]) / len(d["fairs"])
         raw = d["raw"] if d["bet"] != "goals over/under" else d["raw"]
         bet_for_model = {"match winner": "Match Winner", "goals over/under": "Goals Over/Under", "both teams score": "Both Teams Score", "double chance": "Double Chance"}[d["bet"]]
-        pm = p_model(m, bet_for_model, raw if d["bet"] != "goals over/under" else f"{raw} {d['line']}", d["line"])
+        pm = p_model(m1 if d["hz"] else m, bet_for_model, raw if d["bet"] != "goals over/under" else f"{raw} {d['line']}", d["line"])
         t = {"markt": markt, "auswahl": aus, "q": q, "book": d["book"], "margin": d["margin"], "p_market": p_mkt, "p_model": pm,
              "n_books": len(d["fairs"]), "value": (p_mkt * q - 1) * 100 if len(d["fairs"]) >= 2 else None,
-             "model_value": (pm * q - 1) * 100 if pm is not None else None, "pin_value": None}
+             "model_value": (pm * q - 1) * 100 if pm is not None else None, "pin_value": None, "hz": d["hz"]}
         t["lvl"], t["why_bad"], t["why_good"] = judge_pre(t)
         tips.append(t)
     order = {"go": 0, "small": 1, "no": 2}
@@ -797,6 +934,15 @@ def live_plan(m, home, away):
         out.append(f"Torarm erwartet ({de(lam, 1)} Tore). Live: bei 0:0 / 1:0 um Minute 60 eher Unter prüfen.")
     else:
         out.append(f"Normales Torniveau ({de(lam, 1)} Tore). Live entscheidet die Statistik – erst ab Minute 55 schauen.")
+    mh = m.get("ht")
+    if mh:
+        p05 = over_p(mh, 0.5)
+        if p05 >= 0.75:
+            out.append(f"1. HZ: Tor vor der Pause zu {de(p05 * 100, 0)} % erwartet. Steht es zur Minute 20–30 noch 0:0, Über 0,5 HZ prüfen (Quote steigt dann).")
+        elif p05 <= 0.62:
+            out.append(f"1. HZ: eher ruhig ({de(p05 * 100, 0)} % für ein Tor vor der Pause). Live eher Unter 1,5 HZ oder HZ-Remis prüfen, nicht Über.")
+        else:
+            out.append(f"1. HZ: normal ({de(p05 * 100, 0)} % für ein Tor vor der Pause). Erst ab Minute 20 mit Live-Statistik entscheiden.")
     if o["pH"] >= 0.55:
         out.append(f"{home} ist klarer Favorit. Liegt {home} live zurück, wird die Quote auf {home} spannend – aber nur mit guter Statistik.")
     elif o["pA"] >= 0.5:
@@ -926,6 +1072,19 @@ def pre_tab(bank):
         txt = "".join(f'<p style="margin:6px 0"><b>{H(tn)}:</b> {H(", ".join(ps))}</p>' for tn, ps in by.items())
         st.markdown(f'<div class="wr-h2">Ausfälle</div><div class="wr-card">{txt}</div>', unsafe_allow_html=True)
 
+    # 1. Halbzeit
+    mh = m["ht"]
+    st.markdown(ht_card(mh, home, away), unsafe_allow_html=True)
+    hz_h2h = [x for x in (pred.get("h2h") or []) if ((x.get("score") or {}).get("halftime") or {}).get("home") is not None]
+    hz_h2h = sorted(hz_h2h, key=lambda x: x["fixture"]["date"], reverse=True)[:5]
+    extra = f'Anteil 1. HZ an allen Toren laut Saison: {de(mh["share"] * 100, 0)} %'
+    if hz_h2h:
+        ht_g = [x["score"]["halftime"]["home"] + x["score"]["halftime"]["away"] for x in hz_h2h]
+        pausen = ", ".join(f'{x["score"]["halftime"]["home"]}:{x["score"]["halftime"]["away"]}' for x in hz_h2h)
+        extra += (f' · Direktvergleich: Pausenstände {pausen}'
+                  f' – Tor vor der Pause in {sum(1 for g in ht_g if g > 0)} von {len(ht_g)}')
+    st.markdown(f'<p class="wr-small">{H(extra)}</p>', unsafe_allow_html=True)
+
     # Live-Plan
     st.markdown('<div class="wr-h2">Plan fürs Live-Spiel</div><div class="wr-card"><ul style="margin:0;padding-left:18px">'
                 + "".join(f"<li>{H(x)}</li>" for x in live_plan(m, home, away)) + '</ul></div>', unsafe_allow_html=True)
@@ -935,15 +1094,14 @@ def pre_tab(bank):
         st.markdown('<div class="wr-status bad">Für dieses Spiel gibt es (noch) keine Vorab-Quoten bei API-Football. Die Prognose oben gilt trotzdem.</div>', unsafe_allow_html=True)
         return
     tips = pre_analyse(books, m)
-    good = [t for t in tips if t["lvl"] != "no"]
-    no = [t for t in tips if t["lvl"] == "no"]
-    head = (f'<div class="wr-h2">Vorab-Rangliste</div><p class="wr-small">Beste Quote aus {len(books)} Buchmachern · Value = gegen den fairen Schnitt aller Buchmacher. '
-            'Zählt zu deinen max. 3 Wetten/Tag.</p>'
-            + ('<div class="wr-status bad">Kein Vorab-Tipp erfüllt deine Regeln – lieber live entscheiden.</div>' if not good else ""))
-    st.markdown(head + "".join(tip_card(t, k, bank, f"bei {t['book']}") for k, t in enumerate(good[:8], 1)), unsafe_allow_html=True)
-    if no:
-        with st.expander(f"🔴 {len(no)}× Finger weg anzeigen"):
-            st.markdown("".join(tip_card(t, 0, bank, f"bei {t['book']}") for t in no), unsafe_allow_html=True)
+    ql = lambda t: f"bei {t['book']}"
+    sub = (f'<p class="wr-small">Beste Quote aus {len(books)} Buchmachern · Value = gegen den fairen Schnitt aller Buchmacher. '
+           'Zählt zu deinen max. 3 Wetten/Tag.</p>')
+    rank_block("Vorab-Rangliste (ganzes Spiel)", [t for t in tips if not t["hz"]], bank, ql,
+               "Kein Vorab-Tipp erfüllt deine Regeln – lieber live entscheiden.", sub)
+    hz = [t for t in tips if t["hz"]]
+    rank_block("Vorab-Rangliste 1. Halbzeit", hz, bank, ql,
+               "Kein 1.-HZ-Tipp erfüllt deine Regeln." if hz else "Keine 1.-HZ-Quoten für dieses Spiel.")
     st.markdown('<p class="wr-small">Quote vor dem Setzen in deiner App prüfen – dein Buchmacher kann anders liegen. Statistik ist keine Garantie. Wetten ab 18.</p>', unsafe_allow_html=True)
 
 
