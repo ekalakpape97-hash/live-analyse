@@ -1180,9 +1180,15 @@ def scan_tab(bank):
     default = [i for i in ids if i in TOP_LIGEN]
     alle = st.toggle("Alle Ligen scannen (kostet mehr Abfragen)", value=not default, key="scan_alle")
     wahl = ids if alle else st.multiselect("Ligen", ids, default=default or ids[:5], format_func=lambda i: ligen[i], key="scan_ligen")
-    fenster = st.radio("Zeitfenster", ["Minute 55–80 (deine Regel)", "Minute 20–41 (1. HZ)", "Alle Minuten"], key="scan_fenster")
-    thr = st.slider("Mindest-Überlegenheit: Wenn ein Tor fällt, dann zu mindestens … % durch ein Team", 55, 75, 60, step=5, format="%d %%", key="scan_thr") / 100
-    lo, hi = (MIN_FROM, MIN_TO) if fenster.startswith("Minute 55") else (20, 41) if fenster.startswith("Minute 20") else (0, 130)
+    modus = st.radio("Was suchen?", ["🎯 Wer schießt das nächste Tor?", "🧊 Kein Tor mehr (Minute 60–90)"], key="scan_modus")
+    kein_tor = modus.startswith("🧊")
+    if kein_tor:
+        thr0 = st.slider("Mindest-Chance, dass kein Tor mehr fällt", 50, 85, 65, step=5, format="%d %%", key="scan_thr0") / 100
+        lo, hi = 60, 90
+    else:
+        fenster = st.radio("Zeitfenster", ["Minute 55–80 (deine Regel)", "Minute 20–41 (1. HZ)", "Alle Minuten"], key="scan_fenster")
+        thr = st.slider("Mindest-Überlegenheit: Wenn ein Tor fällt, dann zu mindestens … % durch ein Team", 55, 75, 60, step=5, format="%d %%", key="scan_thr") / 100
+        lo, hi = (MIN_FROM, MIN_TO) if fenster.startswith("Minute 55") else (20, 41) if fenster.startswith("Minute 20") else (0, 130)
     cand = [f for f in fx if f["league"].get("id", f["league"]["name"]) in wahl and lo <= int(f["fixture"]["status"].get("elapsed") or 0) <= hi
             and f["fixture"]["status"].get("short") not in ("HT", "BT", "P")]
     st.markdown(f'<p class="wr-small"><b>{len(cand)} Spiele</b> passen · ein Scan kostet ca. {len(cand)} Abfragen · API-Football übrig heute: {H(st.session_state.get("af_left", "?"))}</p>', unsafe_allow_html=True)
@@ -1209,7 +1215,14 @@ def scan_tab(bank):
         st.markdown('<p class="wr-small">Tipp: alle 5 Minuten neu scannen reicht – die Statistik ändert sich nicht jede Sekunde.</p>', unsafe_allow_html=True)
         return
     res = [r for r in res if lo <= r["minute"] <= hi]
+    if kein_tor:
+        nogoal_results(res, thr0, bank)
+        return
     with_stats = [r for r in res if r["has_stats"]]
+    dead = [r for r in with_stats if r["p1"] < 0.45]
+    with_stats = [r for r in with_stats if r["p1"] >= 0.45]
+    if dead:
+        st.markdown(f'<p class="wr-small">🧊 {len(dead)} Spiele ausgefiltert – dort fällt wahrscheinlich kein Tor mehr (unter 45 %). Siehe Modus „Kein Tor mehr“.</p>', unsafe_allow_html=True)
     hits = sorted([r for r in with_stats if r["dom"] >= thr], key=lambda r: -(r["dom"] * 0.6 + r["best"] * 0.4))
     rest = sorted([r for r in with_stats if r["dom"] < thr], key=lambda r: -r["dom"])
     nost = [r for r in res if not r["has_stats"]]
@@ -1244,6 +1257,81 @@ def scan_tab(bank):
     if nost:
         st.markdown(f'<p class="wr-small">{len(nost)} Spiele ohne Live-Statistik übersprungen (kleine Ligen).</p>', unsafe_allow_html=True)
     st.markdown('<p class="wr-small">„Nächstes Tor“ ist schwer vorherzusagen – auch klare Überlegenheit trifft oft nicht. Nur mit guter Quote und Ampel setzen. Wetten ab 18.</p>', unsafe_allow_html=True)
+
+
+def nogoal_card(r, thr0):
+    f, S, m = r["f"], r["S"], r["m"]
+    home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
+    line = r["gh"] + r["ga"] + 0.5
+    p0 = r["p0"]
+    warn = []
+    if r["minute"] >= MIN_STOP:
+        lvl, tag = "no", "Zu spät"
+        warn.append("ab Minute 85 nicht mehr setzen – nur beobachten")
+    elif p0 >= thr0 + 0.08:
+        lvl, tag = "go", "Sehr ruhig"
+    else:
+        lvl, tag = "small", "Ruhig"
+    rh, ra = int(S["home"].get("Red Cards") or 0), int(S["away"].get("Red Cards") or 0)
+    if rh or ra:
+        warn.append(f"Rote Karte ({rh}:{ra}) – Spiel kann kippen")
+    if m["tempo"] > 1.1:
+        warn.append(f"Tempo {de(m['tempo'])}× – eher viel los")
+    if abs(r["gh"] - r["ga"]) == 1:
+        warn.append("nur 1 Tor Unterschied – der Verlierer drückt am Ende oft")
+    if r["gh"] == r["ga"] and r["minute"] < 75:
+        warn.append("Unentschieden – beide könnten noch auf Sieg spielen")
+    sot = lambda side: int(S[side].get("Shots on Goal") or 0)
+    xg = lambda side: S[side].get("expected_goals")
+    xg_txt = f'xG {de(xg("home"))} : {de(xg("away"))} · ' if xg("home") is not None and xg("away") is not None else ""
+    li = "".join(f'<li class="y">{H(w)}</li>' for w in warn)
+    return (f'<div class="wr-tip {lvl}"><h4><span class="wr-amp {lvl}">{tag}</span>{H(home)} <b>{r["gh"]}:{r["ga"]}</b> {H(away)} · {r["minute"]}\'</h4>'
+            f'<div class="wr-q" style="color:var(--good)">{de(p0 * 100, 0)} %<small>kein Tor mehr</small></div>'
+            '<div class="wr-chips">'
+            f'<div><span>Tipp</span><b>Unter {de(line, 1)}</b></div>'
+            f'<div><span>Faire Quote</span><b>{de(1 / p0) if p0 > 0.01 else "–"}</b></div>'
+            f'<div><span>Resttore erwartet</span><b>{de(m["lam"])}</b></div>'
+            f'<div><span>Tempo</span><b>{de(m["tempo"])}×</b></div></div>'
+            f'<div class="wr-small" style="grid-column:1/-1">{H(xg_txt)}Torschüsse {sot("home")} : {sot("away")} · {H(f["league"]["name"])}</div>'
+            + (f'<ul>{li}</ul>' if li else "") + '</div>')
+
+
+def nogoal_results(res, thr0, bank):
+    with_stats = [r for r in res if r["has_stats"]]
+    hits = sorted([r for r in with_stats if r["p0"] >= thr0], key=lambda r: (r["minute"] >= MIN_STOP, -r["p0"]))
+    rest = sorted([r for r in with_stats if r["p0"] < thr0], key=lambda r: -r["p0"])
+    st.markdown(f'<div class="wr-h2">🧊 Kein Tor mehr: {len(hits)}</div><p class="wr-small">Scan von {H(st.session_state.get("scan_time", "?"))} Uhr · {len(res)} Spiele (Minute 60–90) geprüft · '
+                'Wette dazu: <b>Unter (aktueller Stand + 0,5)</b> oder „Nächstes Tor: Kein Tor“.</p>'
+                + ("".join(nogoal_card(r, thr0) for r in hits) if hits else '<div class="wr-status bad">Gerade kein Spiel ruhig genug – nichts erzwingen.</div>'),
+                unsafe_allow_html=True)
+    for r in [x for x in hits if x["minute"] < MIN_STOP][:6]:
+        f = r["f"]
+        lab = f'{f["teams"]["home"]["name"]} – {f["teams"]["away"]["name"]}'
+        if st.button(f"Unter-Quote prüfen: {lab}", key=f"scan_un_{r['fid']}", use_container_width=True):
+            st.session_state["scan_un"] = r["fid"]
+        if st.session_state.get("scan_un") == r["fid"]:
+            try:
+                od = live_odds(r["fid"])
+            except Exception as e:
+                st.error(f"Quoten-Fehler: {e}")
+                continue
+            if not od:
+                st.markdown('<div class="wr-status bad">Gerade keine Live-Quoten für dieses Spiel.</div>', unsafe_allow_html=True)
+                continue
+            g = r["gh"] + r["ga"]
+            want = {f"Unter {de(g + 0.5, 1)}", f"Unter {de(g + 1.5, 1)}"}
+            tips = [t for t in analyse(od, r["m"], r["minute"], None, None)
+                    if (t["markt"] == "Über/Unter" and t["auswahl"] in want) or (t["markt"] == "Nächstes Tor" and t["auswahl"] == "Kein Tor")]
+            rank_block(f"Unter-Tipps – {H(lab)}", tips, bank,
+                       empty="Keine Unter-Quote im Angebot oder Quote unter 1,35 (dann lohnt es nicht)." if not tips else "Keine Unter-Quote erfüllt deine Regeln.")
+    if rest:
+        with st.expander(f"⚪ {len(rest)} Spiele mit Torgefahr (unter {int(thr0 * 100)} % kein Tor)"):
+            st.markdown("".join(f'<p style="margin:6px 0">{H(r["f"]["teams"]["home"]["name"])} {r["gh"]}:{r["ga"]} {H(r["f"]["teams"]["away"]["name"])} · {r["minute"]}\' – '
+                                f'kein Tor mehr {de(r["p0"] * 100, 0)} %</p>' for r in rest), unsafe_allow_html=True)
+    nost = [r for r in res if not r["has_stats"]]
+    if nost:
+        st.markdown(f'<p class="wr-small">{len(nost)} Spiele ohne Live-Statistik übersprungen.</p>', unsafe_allow_html=True)
+    st.markdown('<p class="wr-small">Unter-Quoten sind spät oft unter 1,35 – dann lohnt es nicht. Ein Tor in der Nachspielzeit reicht zum Verlieren. Wetten ab 18.</p>', unsafe_allow_html=True)
 
 
 ui()
