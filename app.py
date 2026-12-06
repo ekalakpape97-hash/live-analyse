@@ -17,6 +17,7 @@ Schlüssel in .streamlit/secrets.toml bzw. in den Streamlit-Secrets:
   ODDS_API_KEY    = "..."      (optional, für Pinnacle)
   APP_PASSWORT    = "..."      (optional, damit niemand sonst deine Abfragen verbraucht)
 """
+import html
 import math
 import os
 import re
@@ -36,7 +37,7 @@ def secret(name):
         return os.getenv(name, "")
 
 
-AF_KEY = secret("APIFOOTBALL_KEY")
+AF_KEY = str(secret("APIFOOTBALL_KEY")).strip().strip('"').strip("'").strip("“”„").strip()
 ODDS_KEY = secret("ODDS_API_KEY")
 PASSWORT = secret("APP_PASSWORT")
 
@@ -77,14 +78,29 @@ def fnum(v):
 AF = "https://v3.football.api-sports.io"
 
 
+RAPID = "https://api-football-v1.p.rapidapi.com/v3"
+
+
 def af_get(path, **params):
-    r = requests.get(AF + path, params=params, headers={"x-apisports-key": AF_KEY}, timeout=20)
-    r.raise_for_status()
-    js = r.json()
-    if js.get("errors"):
-        raise RuntimeError(f"API-Football: {js['errors']}")
-    st.session_state["af_left"] = r.headers.get("x-ratelimit-requests-remaining", "?")
-    return js.get("response", [])
+    """Erst direkt bei API-Sports, bei 401/403 automatisch über RapidAPI (falls der Key von dort stammt)."""
+    tries = [(AF + path, {"x-apisports-key": AF_KEY}), (RAPID + path, {"x-rapidapi-key": AF_KEY, "x-rapidapi-host": "api-football-v1.p.rapidapi.com"})]
+    last = None
+    for url, hdr in tries:
+        r = requests.get(url, params=params, headers=hdr, timeout=20)
+        if r.status_code in (401, 403):
+            last = r
+            continue
+        r.raise_for_status()
+        js = r.json()
+        errs = js.get("errors")
+        if errs:
+            raise RuntimeError(f"API-Football meldet: {errs}")
+        st.session_state["af_left"] = r.headers.get("x-ratelimit-requests-remaining", "?")
+        return js.get("response", [])
+    raise RuntimeError(
+        f"Zugriff verweigert ({last.status_code if last is not None else '?'}). Der API-Key wird nicht akzeptiert. "
+        "Prüfen: 1) Key genau kopiert (ohne Leerzeichen, gerade Anführungszeichen in den Secrets)? "
+        "2) E-Mail bei api-football bestätigt? 3) Im Dashboard unter 'My Access' ist der Key aktiv?")
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -378,23 +394,118 @@ def bank_stake(lvl, bank):
 
 
 # ---------------- Oberfläche ----------------
+CSS = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Barlow:wght@400;500;600;700&display=swap');
+:root{--bg:#F5F3F0;--card:#FFFFFF;--ink:#221A14;--mut:#6B6158;--line:#E2DBD3;--acc:#B4501A;--h:#1F5FBF;--a:#C2412D;
+ --good:#1E7A48;--goodbg:#E2F3E8;--mid:#8A6A12;--midbg:#F6EED8;--bad:#A23B2E;--badbg:#F6E5E2;--d:"Barlow Condensed","Arial Narrow",sans-serif}
+.stApp{background:var(--bg)}
+html,body,.stApp,p,li,label,input,button{font-family:"Barlow","Segoe UI",system-ui,sans-serif!important}
+.block-container{max-width:720px;padding-top:1.2rem}
+.wr-title{font-family:var(--d);font-weight:700;font-size:2.4rem;line-height:1.05;margin:.2rem 0 .1rem;color:var(--ink)}
+.wr-lead{color:var(--mut);margin:0 0 .8rem;font-size:.95rem}
+.stButton>button[kind="primary"]{background:var(--acc)!important;border-color:var(--acc)!important;color:#fff!important;font-weight:700;font-size:1.05rem;min-height:48px;border-radius:8px}
+.stTextInput input,.stNumberInput input{background:var(--card)!important;border-radius:8px!important;font-size:16px!important;color:var(--ink)!important}
+.wr-card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin:10px 0;color:var(--ink)}
+.wr-game{font-family:var(--d);font-weight:700;font-size:1.9rem;line-height:1.1;padding-bottom:6px;border-bottom:3px solid var(--acc);color:var(--ink)}
+.wr-game .h{color:var(--h)}.wr-game .a{color:var(--a)}
+.wr-meta{color:var(--mut);font-size:.92rem;margin-top:6px}
+.wr-big{font-family:var(--d);font-weight:700;font-size:3.6rem;line-height:1;color:var(--acc)}
+.wr-kpis{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:10px}
+.wr-kpis div{border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:var(--card)}
+.wr-kpis span{display:block;font-size:.75rem;color:var(--mut);text-transform:uppercase;letter-spacing:.05em}
+.wr-kpis b{font-family:var(--d);font-size:1.45rem;color:var(--ink)}
+.wr-bar{display:flex;height:14px;border-radius:7px;overflow:hidden;background:var(--line);margin-top:12px}
+.wr-bar i{display:block;height:100%}
+.wr-small{font-size:.85rem;color:var(--mut);margin-top:6px}
+.wr-h2{font-family:var(--d);font-weight:700;font-size:1.5rem;margin:18px 0 4px;color:var(--ink)}
+.wr-tip{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px;margin:10px 0;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 10px;align-items:center;color:var(--ink)}
+.wr-tip.go{border:2px solid var(--good)}.wr-tip.small{border-left:6px solid var(--mid)}.wr-tip.no{border-left:6px solid var(--bad);opacity:.85}
+.wr-tip h4{margin:0;padding:0;font-size:1.02rem;font-weight:600;color:var(--ink)}
+.wr-q{font-family:var(--d);font-size:1.7rem;font-weight:700;text-align:right;line-height:1;color:var(--ink)}
+.wr-q small{display:block;font-family:"Barlow",sans-serif;font-size:.72rem;color:var(--mut);font-weight:600}
+.wr-amp{font-family:var(--d);font-weight:700;font-size:.95rem;text-transform:uppercase;letter-spacing:.03em;padding:2px 10px;border-radius:99px;margin-right:6px}
+.wr-amp.go{background:var(--good);color:#fff}.wr-amp.small{background:var(--midbg);color:var(--mid)}.wr-amp.no{background:var(--badbg);color:var(--bad)}
+.wr-no{font-family:var(--d);font-weight:700;display:inline-grid;place-items:center;width:28px;height:28px;border-radius:50%;background:var(--bg);color:var(--mut);margin-right:6px}
+.wr-tip.go .wr-no{background:var(--good);color:#fff}
+.wr-chips{grid-column:1/-1;display:grid;grid-template-columns:repeat(auto-fit,minmax(86px,1fr));gap:6px;margin-top:6px}
+.wr-chips div{border:1px solid var(--line);border-radius:8px;padding:5px 8px}
+.wr-chips span{display:block;font-size:.68rem;color:var(--mut);text-transform:uppercase;letter-spacing:.05em}
+.wr-chips b{font-family:var(--d);font-size:1.15rem;color:var(--ink)}
+.wr-chips b.g{color:var(--good)}.wr-chips b.m{color:var(--mid)}.wr-chips b.r{color:var(--bad)}
+.wr-tip ul{grid-column:1/-1;margin:4px 0 0;padding-left:18px;font-size:.86rem}
+.wr-tip li.r{color:var(--bad)}.wr-tip li.y{color:var(--mid)}.wr-tip li.g{color:var(--good)}
+.wr-status{border-radius:10px;padding:10px 12px;font-weight:600;margin:10px 0}
+.wr-status.bad{background:var(--badbg);color:var(--bad)}
+.wr-stat{display:grid;grid-template-columns:3em minmax(0,1fr) 3em;gap:8px;align-items:center;margin:8px 0;font-variant-numeric:tabular-nums}
+.wr-stat .n{font-weight:700}.wr-stat .n:last-child{text-align:right}
+.wr-stat .bar{display:grid;grid-template-columns:1fr 1fr;gap:3px}.wr-stat .bar small{grid-column:1/-1;text-align:center;color:var(--mut);font-size:.8rem}
+.wr-stat .l,.wr-stat .r{height:9px;border-radius:5px;background:var(--line);position:relative;overflow:hidden}
+.wr-stat .l i{position:absolute;right:0;top:0;bottom:0;background:var(--h)}.wr-stat .r i{position:absolute;left:0;top:0;bottom:0;background:var(--a)}
+</style>
+"""
+
+
+def H(x):
+    return html.escape(str(x))
+
+
+AMP = {"go": "Setzen", "small": "Nur klein", "no": "Finger weg"}
+
+
+def tip_card(t, k, bank):
+    v = t["value"]
+    vc = "" if v is None else "g" if v >= 5 else "m" if v >= 0 else "r"
+    mc = "" if t["margin"] is None else "g" if t["margin"] <= 7 else "m" if t["margin"] <= 9 else "r"
+    p = t["p_model"] if t["p_model"] is not None else t["p_market"]
+    bad_cls = "r" if t["lvl"] == "no" else "y"
+    reasons = "".join(f'<li class="{bad_cls}">{H(x)}</li>' for x in t["why_bad"]) + "".join(f'<li class="g">{H(x)}</li>' for x in t["why_good"])
+    num_html = f'<span class="wr-no">{k}</span>' if k else ""
+    stat_txt = de(t["p_model"] * 100, 0) + " %" if t["p_model"] is not None else "–"
+    marge_txt = de(t["margin"], 1) + " %" if t["margin"] is not None else "–"
+    val_txt = (("+" if v >= 0 else "") + de(v, 1) + " %") if v is not None else "–"
+    stake_txt = de(bank_stake(t["lvl"], bank)) + " €" if t["lvl"] != "no" else "–"
+    return (
+        f'<div class="wr-tip {t["lvl"]}">'
+        f'<h4>{num_html}<span class="wr-amp {t["lvl"]}">{AMP[t["lvl"]]}</span>{H(t["markt"])}: <b>{H(t["auswahl"])}</b></h4>'
+        f'<div class="wr-q">{de(t["q"])}<small>Live-Quote</small></div>'
+        '<div class="wr-chips">'
+        f'<div><span>Statistik</span><b>{stat_txt}</b></div>'
+        f'<div><span>Markt</span><b>{de(t["p_market"] * 100, 0)} %</b></div>'
+        f'<div><span>Marge</span><b class="{mc}">{marge_txt}</b></div>'
+        f'<div><span>Value</span><b class="{vc}">{val_txt}</b></div>'
+        f'<div><span>Faire Quote</span><b>{de(1 / p)}</b></div>'
+        f'<div><span>Einsatz</span><b>{stake_txt}</b></div>'
+        f'</div><ul>{reasons}</ul></div>'
+    )
+
+
 def ui():
-    st.title("⚽ Live-Analyse")
+    st.markdown(CSS, unsafe_allow_html=True)
+    st.markdown('<div class="wr-title">⚽ Live-Analyse</div><p class="wr-lead">Live-Spiele, Statistik und Quoten – automatisch, mit Ampel nach deinen Regeln.</p>', unsafe_allow_html=True)
     if PASSWORT and st.session_state.get("ok") is not True:
         pw = st.text_input("Passwort", type="password")
         if pw == PASSWORT:
             st.session_state["ok"] = True
             st.rerun()
+        elif pw:
+            st.error("Falsches Passwort.")
         st.stop()
     if not AF_KEY:
         st.error("APIFOOTBALL_KEY fehlt – in den Secrets eintragen.")
         st.stop()
 
-    with st.sidebar:
-        bank = st.number_input("Bankroll €", min_value=10.0, value=100.0, step=10.0)
-        st.caption(f"Setzen = {de(bank_stake('go', bank))} € · Nur klein = {de(bank_stake('small', bank))} €")
-        st.markdown("**Deine Regeln**  \nQuote 1,40–1,75 · Marge ≤ 7 % · Minute 55–80 · Value ≥ 5 % · max. 3 Wetten/Tag · Stopp nach 3 Verlusten · keine Kombis")
-        st.caption(f"API-Football übrig heute: {st.session_state.get('af_left', '?')}" + (f" · Odds API: {st.session_state.get('odds_left', '?')}" if ODDS_KEY else ""))
+    with st.expander("⚙️ Bankroll & Regeln"):
+        bank = st.number_input("Bankroll €", min_value=10.0, value=float(st.session_state.get("bank", 100.0)), step=10.0)
+        st.session_state["bank"] = bank
+        left = H(st.session_state.get("af_left", "?"))
+        odds_left = f' · Odds API: {H(st.session_state.get("odds_left", "?"))}' if ODDS_KEY else ""
+        st.markdown(
+            f'<div class="wr-kpis"><div><span>Setzen (2 %)</span><b>{de(bank_stake("go", bank))} €</b></div>'
+            f'<div><span>Nur klein (1 %)</span><b>{de(bank_stake("small", bank))} €</b></div></div>'
+            '<p class="wr-small">Quote 1,40–1,75 · Marge ≤ 7 % (über 9 % rot) · Minute 55–80 · Value ≥ 5 % · max. 3 Wetten/Tag · Stopp nach 3 Verlusten · keine Kombis</p>'
+            f'<p class="wr-small">API-Football übrig heute: {left}{odds_left}</p>', unsafe_allow_html=True)
+    bank = st.session_state.get("bank", 100.0)
 
     suche = st.text_input("Team suchen (leer = alle Live-Spiele)", placeholder="z. B. Werder")
     try:
@@ -406,9 +517,8 @@ def ui():
         q = toks(suche)
         fx = [f for f in fx if any(w in norm(f["teams"]["home"]["name"] + " " + f["teams"]["away"]["name"]) for w in q)]
     if not fx:
-        st.info("Gerade kein passendes Live-Spiel.")
+        st.markdown('<div class="wr-card"><b>Gerade kein passendes Live-Spiel.</b><p class="wr-small">Probier es, wenn Spiele laufen – z. B. Bundesliga samstags ab 15:30 Uhr.</p></div>', unsafe_allow_html=True)
         st.stop()
-    # Spiele im Zielfenster zuerst
     fx.sort(key=lambda f: (0 if MIN_FROM <= (f["fixture"]["status"].get("elapsed") or 0) <= MIN_TO else 1, f["league"]["name"]))
     labels = [f"{f['teams']['home']['name']} {f['goals']['home']}:{f['goals']['away']} {f['teams']['away']['name']} · {f['fixture']['status'].get('elapsed') or 0}' · {f['league']['name']}" for f in fx]
     i = st.selectbox(f"{len(fx)} Live-Spiele (Minute 55–80 zuerst)", range(len(fx)), format_func=lambda k: labels[k])
@@ -417,8 +527,8 @@ def ui():
     gh, ga = int(f["goals"]["home"] or 0), int(f["goals"]["away"] or 0)
     home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
 
-    if not st.button("🔎 Analysieren", type="primary", use_container_width=True):
-        st.caption("Jede Analyse braucht 2 Abfragen (Statistik + Quoten). Gratis: 100 am Tag.")
+    if not st.button("Analysieren", type="primary", use_container_width=True):
+        st.markdown('<p class="wr-small">Jede Analyse braucht 2 Abfragen (Statistik + Quoten). Gratis: 100 am Tag.</p>', unsafe_allow_html=True)
         st.stop()
 
     with st.spinner("Hole Statistik und Live-Quoten …"):
@@ -435,52 +545,55 @@ def ui():
             except Exception:
                 pin = {}
     m = model(minute, gh, ga, S)
+    nh = m["lh"] / m["lam"] * (1 - m["p0"]) * 100 if m["lam"] else 0
+    na = m["la"] / m["lam"] * (1 - m["p0"]) * 100 if m["lam"] else 0
+    p1 = 1 - m["p0"]
+    fair1 = de(1 / p1) if p1 > 0 else "–"
+    o = m["o"]
 
-    st.header(f"{home} {gh}:{ga} {away}")
-    st.caption(f"{f['league']['country']} · {f['league']['name']} · Minute {minute}")
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Noch ein Tor", f"{de((1 - m['p0']) * 100, 0)} %")
-    c2.metric("Erw. Resttore", de(m["lam"]))
-    c3.metric("Tempo", f"{de(m['tempo'])}×")
-    c1, c2, c3 = st.columns(3)
-    c1.metric(f"Nächstes Tor {home[:12]}", f"{de(m['lh'] / m['lam'] * (1 - m['p0']) * 100 if m['lam'] else 0, 0)} %")
-    c2.metric(f"Nächstes Tor {away[:12]}", f"{de(m['la'] / m['lam'] * (1 - m['p0']) * 100 if m['lam'] else 0, 0)} %")
-    c3.metric("Endstand 1 / X / 2", f"{de(m['o']['pH'] * 100, 0)}/{de(m['o']['pD'] * 100, 0)}/{de(m['o']['pA'] * 100, 0)}")
+    st.markdown(
+        '<div class="wr-card">'
+        f'<div class="wr-game"><span class="h">{H(home)}</span> {gh}:{ga} <span class="a">{H(away)}</span></div>'
+        f'<div class="wr-meta">{H(f["league"]["country"])} · {H(f["league"]["name"])} · <b>{minute}\'</b></div>'
+        f'<div style="margin-top:12px" class="wr-big">{de(p1 * 100, 0)} %</div>'
+        f'<div class="wr-small">Chance, dass noch ein Tor fällt · faire Quote {fair1} · kein Tor mehr {de(m["p0"] * 100, 0)} %</div>'
+        '<div class="wr-kpis">'
+        f'<div><span>Erwartete Resttore</span><b>{de(m["lam"])}</b></div>'
+        f'<div><span>Tempo</span><b>{de(m["tempo"])}×</b></div>'
+        f'<div><span>Endstand 1 / X / 2</span><b>{de(o["pH"] * 100, 0)} / {de(o["pD"] * 100, 0)} / {de(o["pA"] * 100, 0)} %</b></div>'
+        f'<div><span>Beide treffen</span><b>{de(o["btts"] * 100, 0)} %</b></div>'
+        '</div>'
+        f'<div class="wr-bar"><i style="width:{nh:.1f}%;background:var(--h)"></i><i style="width:{m["p0"] * 100:.1f}%;background:var(--line)"></i><i style="width:{na:.1f}%;background:var(--a)"></i></div>'
+        f'<div class="wr-small">Nächstes Tor: {H(home)} {de(nh, 0)} % · kein Tor {de(m["p0"] * 100, 0)} % · {H(away)} {de(na, 0)} %</div>'
+        '</div>', unsafe_allow_html=True)
 
-    with st.expander("Live-Statistik"):
-        keys = ["Ball Possession", "Total Shots", "Shots on Goal", "expected_goals", "Corner Kicks", "Dangerous Attacks", "Yellow Cards", "Red Cards"]
-        de_names = {"Ball Possession": "Ballbesitz %", "Total Shots": "Schüsse", "Shots on Goal": "Schüsse aufs Tor", "expected_goals": "xG", "Corner Kicks": "Ecken",
-                    "Dangerous Attacks": "Gefährl. Angriffe", "Yellow Cards": "Gelb", "Red Cards": "Rot"}
-        rows = [{"": de_names[k], home: S["home"].get(k), away: S["away"].get(k)} for k in keys if S["home"].get(k) is not None or S["away"].get(k) is not None]
-        st.table(rows) if rows else st.write("Keine Statistik für dieses Spiel.")
-        if m["notes"]:
-            st.caption(" · ".join(m["notes"]))
+    keys = [("Ball Possession", "Ballbesitz %", 0), ("expected_goals", "xG", 2), ("Shots on Goal", "Schüsse aufs Tor", 0), ("Total Shots", "Schüsse", 0),
+            ("Corner Kicks", "Ecken", 0), ("Dangerous Attacks", "Gefährl. Angriffe", 0), ("Yellow Cards", "Gelb", 0), ("Red Cards", "Rot", 0)]
+    rows = ""
+    for k, lab, d in keys:
+        a, b = S["home"].get(k), S["away"].get(k)
+        if a is None and b is None:
+            continue
+        a, b = a or 0, b or 0
+        t = (a + b) or 1
+        rows += (f'<div class="wr-stat"><span class="n" style="color:var(--h)">{de(a, d)}</span><div class="bar"><small>{lab}</small>'
+                 f'<span class="l"><i style="width:{a / t * 100:.0f}%"></i></span><span class="r"><i style="width:{b / t * 100:.0f}%"></i></span></div>'
+                 f'<span class="n" style="color:var(--a)">{de(b, d)}</span></div>')
+    notes = f'<p class="wr-small">{H(" · ".join(m["notes"]))}</p>' if m["notes"] else ""
+    st.markdown(f'<div class="wr-h2">Wer ist besser?</div><div class="wr-card">{rows or "Keine Statistik für dieses Spiel."}{notes}</div>', unsafe_allow_html=True)
 
     tips = analyse(od, m, minute, pin)
     if not od:
-        st.warning("Für dieses Spiel gibt es gerade keine Live-Quoten (Markt gesperrt oder Liga nicht abgedeckt). Die Statistik oben gilt trotzdem.")
+        st.markdown('<div class="wr-status bad">Für dieses Spiel gibt es gerade keine Live-Quoten (Markt gesperrt oder Liga nicht abgedeckt). Die Prognose oben gilt trotzdem.</div>', unsafe_allow_html=True)
         st.stop()
     good = [t for t in tips if t["lvl"] != "no"]
-    st.subheader("Rangliste")
-    if not good:
-        st.error("Kein Tipp erfüllt deine Regeln – auslassen.")
-    for k, t in enumerate(good[:8], 1):
-        icon = "🟢 SETZEN" if t["lvl"] == "go" else "🟡 NUR KLEIN"
-        with st.container(border=True):
-            st.markdown(f"**{k}. {icon}** — {t['markt']}: **{t['auswahl']}** @ **{de(t['q'])}**")
-            a, b, c, d = st.columns(4)
-            a.metric("Statistik", f"{de(t['p_model'] * 100, 0)} %" if t["p_model"] is not None else "–")
-            b.metric("Markt", f"{de(t['p_market'] * 100, 0)} %")
-            c.metric("Marge", f"{de(t['margin'], 1)} %" if t["margin"] is not None else "–")
-            d.metric("Value", f"{'+' if (t['value'] or 0) >= 0 else ''}{de(t['value'], 1)} %" if t["value"] is not None else "–")
-            st.caption(f"Einsatz **{de(bank_stake(t['lvl'], bank))} €** · faire Quote {de(1 / (t['p_model'] or t['p_market']))}"
-                       + (f" · ⚠️ {'; '.join(t['why_bad'])}" if t["why_bad"] else "") + (f" · ✅ {'; '.join(t['why_good'])}" if t["why_good"] else ""))
     no = [t for t in tips if t["lvl"] == "no"]
+    head = '<div class="wr-h2">Rangliste</div>' + ('<div class="wr-status bad">Kein Tipp erfüllt deine Regeln – auslassen.</div>' if not good else "")
+    st.markdown(head + "".join(tip_card(t, k, bank) for k, t in enumerate(good[:8], 1)), unsafe_allow_html=True)
     if no:
-        with st.expander(f"{len(no)}× Finger weg"):
-            for t in no:
-                st.write(f"🔴 {t['markt']}: {t['auswahl']} @ {de(t['q'])} — {'; '.join(t['why_bad'])}")
-    st.caption("Quote vor dem Setzen in deiner App prüfen. Die Statistik-Chance ist ein Modell, keine Garantie. Wetten ab 18.")
+        with st.expander(f"🔴 {len(no)}× Finger weg anzeigen"):
+            st.markdown("".join(tip_card(t, 0, bank) for t in no), unsafe_allow_html=True)
+    st.markdown('<p class="wr-small">Quote vor dem Setzen in deiner App prüfen. Die Statistik-Chance ist ein Modell, keine Garantie. Wetten ab 18.</p>', unsafe_allow_html=True)
 
 
 ui()
