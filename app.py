@@ -240,6 +240,18 @@ def p_model(m, market, value, handicap):
         k = math.floor(need)
         under = sum(m["o"]["tot"][: k + 1])
         return 1 - under if v.startswith("over") else under if v.startswith("under") else None
+    if re.search(r"next goal|which team will score|team to score next", mk) and not re.search(r"half", mk):
+        lam = m.get("lam") or 0
+        if not lam:
+            return None
+        p1 = 1 - m["p0"]
+        if v in ("home", "1") or v.startswith("home"):
+            return m["lh"] / lam * p1
+        if v in ("away", "2") or v.startswith("away"):
+            return m["la"] / lam * p1
+        if re.search(r"no ?goal|none|neither|^no$", v):
+            return m["p0"]
+        return None
     if re.search(r"fulltime result|match winner|1x2", mk) and not re.search(r"half", mk):
         return {"home": o["pH"], "draw": o["pD"], "away": o["pA"], "1": o["pH"], "x": o["pD"], "2": o["pA"]}.get(v)
     return None
@@ -282,8 +294,8 @@ def ht_plain(name):
 
 
 # ---------------- Auswertung ----------------
-NAMES = {"home": "1 (Heim)", "draw": "X", "away": "2 (Auswärts)", "home/draw": "1X", "draw/away": "X2", "home/away": "12", "yes": "Ja", "no": "Nein", "over": "Über", "under": "Unter"}
-MARKET_DE = [(r"fulltime result|match winner", "Endergebnis 1X2"), (r"double", "Doppelte Chance"), (r"both teams", "Beide treffen"),
+NAMES = {"home": "1 (Heim)", "draw": "X", "away": "2 (Auswärts)", "home/draw": "1X", "draw/away": "X2", "home/away": "12", "yes": "Ja", "no": "Nein", "over": "Über", "under": "Unter", "no goal": "Kein Tor", "1": "1 (Heim)", "2": "2 (Auswärts)"}
+MARKET_DE = [(r"next goal|which team will score|team to score next", "Nächstes Tor"), (r"fulltime result|match winner", "Endergebnis 1X2"), (r"double", "Doppelte Chance"), (r"both teams", "Beide treffen"),
              (r"over/under|match goals|total", "Über/Unter")]
 
 
@@ -369,7 +381,7 @@ def analyse(odds_resp, m, minute, pin=None, m_ht=None):
             plain = ht_plain(name)
             if m_ht is None or plain is None:
                 continue
-        elif not re.search(r"fulltime result|match winner|double|both teams|over/under|match goals", norm(name)) or re.search(r"half|team|corner|card|asian|1st|2nd", norm(name)):
+        elif not re.search(r"next goal|which team will score|team to score next|fulltime result|match winner|double|both teams|over/under|match goals", norm(name)) or re.search(r"half|team|corner|card|asian|1st|2nd", norm(name)):
             continue
         else:
             plain = name
@@ -389,8 +401,8 @@ def analyse(odds_resp, m, minute, pin=None, m_ht=None):
                 q = fnum(v["odd"])
                 p_mk = (1 / q) / base if full else (1 / q) / 1.06
                 pm = p_model(mm, plain, v["value"], v.get("handicap"))
-                lab = label(v["value"], v.get("handicap"))
                 mkt = ("1. HZ " if hz else "") + market_de(plain)
+                lab = label(v["value"], None if mkt == "Nächstes Tor" else v.get("handicap"))
                 pin_p = pin.get((mkt, lab)) if pin and not hz else None
                 t = {"markt": mkt, "auswahl": lab, "q": q, "margin": (base - 1) * 100 if full else None,
                      "p_market": p_mk, "p_model": pm, "value": (pm * q - 1) * 100 if pm is not None else None,
@@ -603,9 +615,11 @@ def ui():
             f'<p class="wr-small">API-Football übrig heute: {left}{odds_left}</p>', unsafe_allow_html=True)
     bank = st.session_state.get("bank", 100.0)
 
-    tab_live, tab_pre = st.tabs(["🔴 Live", "📅 Heute"])
+    tab_live, tab_scan, tab_pre = st.tabs(["🔴 Live", "🎯 Scanner", "📅 Heute"])
     with tab_live:
         live_tab(bank)
+    with tab_scan:
+        scan_tab(bank)
     with tab_pre:
         pre_tab(bank)
 
@@ -1103,6 +1117,133 @@ def pre_tab(bank):
     rank_block("Vorab-Rangliste 1. Halbzeit", hz, bank, ql,
                "Kein 1.-HZ-Tipp erfüllt deine Regeln." if hz else "Keine 1.-HZ-Quoten für dieses Spiel.")
     st.markdown('<p class="wr-small">Quote vor dem Setzen in deiner App prüfen – dein Buchmacher kann anders liegen. Statistik ist keine Garantie. Wetten ab 18.</p>', unsafe_allow_html=True)
+
+
+# ---------------- Scanner: Wer schießt das nächste Tor? ----------------
+def scan_one(f):
+    fid, minute = f["fixture"]["id"], int(f["fixture"]["status"].get("elapsed") or 0)
+    gh, ga = int(f["goals"]["home"] or 0), int(f["goals"]["away"] or 0)
+    S = stat_map(fixture_stats(fid), f["teams"]["home"]["id"])
+    m = model(minute, gh, ga, S)
+    p1 = 1 - m["p0"]
+    nh = m["lh"] / m["lam"] * p1 if m["lam"] else 0
+    na = m["la"] / m["lam"] * p1 if m["lam"] else 0
+    short = f["fixture"]["status"].get("short")
+    mh = model_ht(minute, gh, ga, m) if (short == "1H" or (short in (None, "LIVE") and minute <= 45)) else None
+    has_stats = bool(S["home"] or S["away"])
+    return {"f": f, "fid": fid, "minute": minute, "gh": gh, "ga": ga, "S": S, "m": m, "nh": nh, "na": na, "p0": m["p0"],
+            "best": max(nh, na), "side": "home" if nh >= na else "away", "mh": mh, "has_stats": has_stats,
+            "dom": max(nh, na) / (nh + na) if nh + na > 0 else 0.5, "p1": p1}
+
+
+def scan_card(r, thr):
+    f, S = r["f"], r["S"]
+    home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
+    fav = home if r["side"] == "home" else away
+    col = "--h" if r["side"] == "home" else "--a"
+    sot = lambda side: int(S[side].get("Shots on Goal") or 0)
+    xg = lambda side: S[side].get("expected_goals")
+    xg_txt = f'xG {de(xg("home"))} : {de(xg("away"))} · ' if xg("home") is not None and xg("away") is not None else ""
+    poss = S["home"].get("Ball Possession")
+    poss_txt = f'Ballbesitz {de(poss, 0)} % · ' if poss else ""
+    hz_txt = f' · Tor bis Pause {de((1 - r["mh"]["p0"]) * 100, 0)} %' if r["mh"] else ""
+    lvl = "go" if r["dom"] >= max(thr + 0.05, 0.68) and r["p1"] >= 0.55 else "small"
+    tag = "Stark" if lvl == "go" else "Knapp drüber"
+    return (f'<div class="wr-tip {lvl}"><h4><span class="wr-amp {lvl}">{tag}</span>{H(home)} <b>{r["gh"]}:{r["ga"]}</b> {H(away)} · {r["minute"]}\'</h4>'
+            f'<div class="wr-q" style="color:var({col})">{de(r["dom"] * 100, 0)} %<small>wenn Tor fällt</small></div>'
+            f'<div style="grid-column:1/-1">Fällt noch ein Tor ({de(r["p1"] * 100, 0)} %), dann eher durch <b style="color:var({col})">{H(fav)}</b>.</div>'
+            '<div class="wr-chips">'
+            f'<div><span>Überlegenheit</span><b style="color:var({col})">{de(r["dom"] * 100, 0)} %</b></div>'
+            f'<div><span>Noch ein Tor</span><b>{de(r["p1"] * 100, 0)} %</b></div>'
+            f'<div><span>Nächstes Tor {H(fav[:12])}</span><b>{de(r["best"] * 100, 0)} %</b></div>'
+            f'<div><span>Faire Quote</span><b>{de(1 / r["best"]) if r["best"] > 0.01 else "–"}</b></div></div>'
+            f'<div class="wr-bar" style="grid-column:1/-1;margin-top:6px"><i style="width:{r["nh"] * 100:.1f}%;background:var(--h)"></i><i style="width:{r["p0"] * 100:.1f}%;background:var(--line)"></i><i style="width:{r["na"] * 100:.1f}%;background:var(--a)"></i></div>'
+            f'<div class="wr-small" style="grid-column:1/-1">{H(home)} {de(r["nh"] * 100, 0)} % · kein Tor {de(r["p0"] * 100, 0)} % · {H(away)} {de(r["na"] * 100, 0)} %</div>'
+            f'<div class="wr-small" style="grid-column:1/-1">{H(xg_txt)}Torschüsse {sot("home")} : {sot("away")} · {H(poss_txt)}Tempo {de(r["m"]["tempo"])}×{H(hz_txt)} · {H(f["league"]["name"])}</div></div>')
+
+
+def scan_tab(bank):
+    st.markdown('<p class="wr-small">Scannt alle passenden Live-Spiele und zeigt, wo ein Team klar das nächste Tor schießen sollte (aus xG, Torschüssen, Ballbesitz, Roten Karten).</p>', unsafe_allow_html=True)
+    try:
+        fx = live_fixtures()
+    except Exception as e:
+        st.error(f"Live-Spiele konnten nicht geladen werden: {e}")
+        return
+    if not fx:
+        st.markdown('<div class="wr-card"><b>Gerade keine Live-Spiele.</b></div>', unsafe_allow_html=True)
+        return
+    ligen = {}
+    for f in fx:
+        lg = f["league"]
+        ligen[lg.get("id", lg["name"])] = f"{lg.get('country', '')} · {lg['name']}"
+    ids = sorted(ligen, key=lambda i: (TOP_LIGEN.index(i) if i in TOP_LIGEN else 99, ligen[i]))
+    default = [i for i in ids if i in TOP_LIGEN]
+    alle = st.toggle("Alle Ligen scannen (kostet mehr Abfragen)", value=not default, key="scan_alle")
+    wahl = ids if alle else st.multiselect("Ligen", ids, default=default or ids[:5], format_func=lambda i: ligen[i], key="scan_ligen")
+    fenster = st.radio("Zeitfenster", ["Minute 55–80 (deine Regel)", "Minute 20–41 (1. HZ)", "Alle Minuten"], key="scan_fenster")
+    thr = st.slider("Mindest-Überlegenheit: Wenn ein Tor fällt, dann zu mindestens … % durch ein Team", 55, 75, 60, step=5, format="%d %%", key="scan_thr") / 100
+    lo, hi = (MIN_FROM, MIN_TO) if fenster.startswith("Minute 55") else (20, 41) if fenster.startswith("Minute 20") else (0, 130)
+    cand = [f for f in fx if f["league"].get("id", f["league"]["name"]) in wahl and lo <= int(f["fixture"]["status"].get("elapsed") or 0) <= hi
+            and f["fixture"]["status"].get("short") not in ("HT", "BT", "P")]
+    st.markdown(f'<p class="wr-small"><b>{len(cand)} Spiele</b> passen · ein Scan kostet ca. {len(cand)} Abfragen · API-Football übrig heute: {H(st.session_state.get("af_left", "?"))}</p>', unsafe_allow_html=True)
+    if st.button(f"🎯 {len(cand)} Spiele jetzt scannen", type="primary", use_container_width=True, key="scan_btn", disabled=not cand):
+        res, err = [], 0
+        bar = st.progress(0.0, text="Scanne …")
+        for k, f in enumerate(cand, 1):
+            try:
+                res.append(scan_one(f))
+            except Exception:
+                err += 1
+            bar.progress(k / len(cand), text=f"Scanne {k}/{len(cand)} …")
+        bar.empty()
+        st.session_state["scan_res"] = res
+        st.session_state["scan_err"] = err
+        st.session_state["scan_time"] = datetime.now(timezone.utc).astimezone().strftime("%H:%M")
+        try:
+            from zoneinfo import ZoneInfo
+            st.session_state["scan_time"] = datetime.now(ZoneInfo("Europe/Berlin")).strftime("%H:%M")
+        except Exception:
+            pass
+    res = st.session_state.get("scan_res")
+    if res is None:
+        st.markdown('<p class="wr-small">Tipp: alle 5 Minuten neu scannen reicht – die Statistik ändert sich nicht jede Sekunde.</p>', unsafe_allow_html=True)
+        return
+    res = [r for r in res if lo <= r["minute"] <= hi]
+    with_stats = [r for r in res if r["has_stats"]]
+    hits = sorted([r for r in with_stats if r["dom"] >= thr], key=lambda r: -(r["dom"] * 0.6 + r["best"] * 0.4))
+    rest = sorted([r for r in with_stats if r["dom"] < thr], key=lambda r: -r["dom"])
+    nost = [r for r in res if not r["has_stats"]]
+    err_txt = f' · {st.session_state.get("scan_err")} Fehler' if st.session_state.get("scan_err") else ""
+    st.markdown(f'<div class="wr-h2">Treffer: {len(hits)}</div><p class="wr-small">Scan von {H(st.session_state.get("scan_time", "?"))} Uhr · {len(res)} Spiele geprüft{err_txt}</p>'
+                + ("".join(scan_card(r, thr) for r in hits) if hits else '<div class="wr-status bad">Kein Team ist gerade klar überlegen – nichts erzwingen.</div>'),
+                unsafe_allow_html=True)
+    for r in hits[:6]:
+        f = r["f"]
+        lab = f'{f["teams"]["home"]["name"]} – {f["teams"]["away"]["name"]}'
+        if st.button(f"Quoten prüfen: {lab}", key=f"scan_od_{r['fid']}", use_container_width=True):
+            st.session_state["scan_od"] = r["fid"]
+        if st.session_state.get("scan_od") == r["fid"]:
+            try:
+                od = live_odds(r["fid"])
+            except Exception as e:
+                st.error(f"Quoten-Fehler: {e}")
+                continue
+            if not od:
+                st.markdown('<div class="wr-status bad">Gerade keine Live-Quoten für dieses Spiel.</div>', unsafe_allow_html=True)
+                continue
+            tips = analyse(od, r["m"], r["minute"], None, r["mh"])
+            nt = [t for t in tips if t["markt"] == "Nächstes Tor"]
+            rank_block(f"Nächstes Tor – {H(lab)}", nt, bank, empty="Der Buchmacher bietet „Nächstes Tor“ gerade nicht an oder keine Quote passt." if not nt else "Keine Quote fürs nächste Tor erfüllt deine Regeln.")
+            other = [t for t in tips if t["markt"] != "Nächstes Tor" and t["lvl"] != "no"][:3]
+            if other:
+                st.markdown(f'<div class="wr-h2">Weitere passende Tipps – {H(lab)}</div>' + "".join(tip_card(t, k, bank) for k, t in enumerate(other, 1)), unsafe_allow_html=True)
+    if rest:
+        with st.expander(f"⚪ {len(rest)} Spiele unklar (unter {int(thr * 100)} %)"):
+            st.markdown("".join(f'<p style="margin:6px 0">{H(r["f"]["teams"]["home"]["name"])} {r["gh"]}:{r["ga"]} {H(r["f"]["teams"]["away"]["name"])} · {r["minute"]}\' – '
+                                f'Überlegenheit {de(r["dom"] * 100, 0)} % · nächstes Tor {de(r["nh"] * 100, 0)} / kein {de(r["p0"] * 100, 0)} / {de(r["na"] * 100, 0)} %</p>' for r in rest), unsafe_allow_html=True)
+    if nost:
+        st.markdown(f'<p class="wr-small">{len(nost)} Spiele ohne Live-Statistik übersprungen (kleine Ligen).</p>', unsafe_allow_html=True)
+    st.markdown('<p class="wr-small">„Nächstes Tor“ ist schwer vorherzusagen – auch klare Überlegenheit trifft oft nicht. Nur mit guter Quote und Ampel setzen. Wetten ab 18.</p>', unsafe_allow_html=True)
 
 
 ui()
