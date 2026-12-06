@@ -615,11 +615,13 @@ def ui():
             f'<p class="wr-small">API-Football übrig heute: {left}{odds_left}</p>', unsafe_allow_html=True)
     bank = st.session_state.get("bank", 100.0)
 
-    tab_live, tab_scan, tab_pre = st.tabs(["🔴 Live", "🎯 Scanner", "📅 Heute"])
+    tab_live, tab_scan, tab_ng, tab_pre = st.tabs(["🔴 Live", "🎯 Scanner", "🧊 Kein Tor", "📅 Heute"])
     with tab_live:
         live_tab(bank)
     with tab_scan:
         scan_tab(bank)
+    with tab_ng:
+        scan_tab(bank, kein_tor=True)
     with tab_pre:
         pre_tab(bank)
 
@@ -1162,8 +1164,11 @@ def scan_card(r, thr):
             f'<div class="wr-small" style="grid-column:1/-1">{H(xg_txt)}Torschüsse {sot("home")} : {sot("away")} · {H(poss_txt)}Tempo {de(r["m"]["tempo"])}×{H(hz_txt)} · {H(f["league"]["name"])}</div></div>')
 
 
-def scan_tab(bank):
-    st.markdown('<p class="wr-small">Scannt alle passenden Live-Spiele und zeigt, wo ein Team klar das nächste Tor schießen sollte (aus xG, Torschüssen, Ballbesitz, Roten Karten).</p>', unsafe_allow_html=True)
+def scan_tab(bank, kein_tor=False):
+    kp = "ng" if kein_tor else "scan"
+    intro = ("Sucht Spiele zwischen Minute 60 und 90, in denen wahrscheinlich kein Tor mehr fällt – passend für Unter-Wetten."
+             if kein_tor else "Scannt alle passenden Live-Spiele und zeigt, wo ein Team klar das nächste Tor schießen sollte (aus xG, Torschüssen, Ballbesitz, Roten Karten).")
+    st.markdown(f'<p class="wr-small">{intro}</p>', unsafe_allow_html=True)
     try:
         fx = live_fixtures()
     except Exception as e:
@@ -1178,21 +1183,19 @@ def scan_tab(bank):
         ligen[lg.get("id", lg["name"])] = f"{lg.get('country', '')} · {lg['name']}"
     ids = sorted(ligen, key=lambda i: (TOP_LIGEN.index(i) if i in TOP_LIGEN else 99, ligen[i]))
     default = [i for i in ids if i in TOP_LIGEN]
-    alle = st.toggle("Alle Ligen scannen (kostet mehr Abfragen)", value=not default, key="scan_alle")
-    wahl = ids if alle else st.multiselect("Ligen", ids, default=default or ids[:5], format_func=lambda i: ligen[i], key="scan_ligen")
-    modus = st.radio("Was suchen?", ["🎯 Wer schießt das nächste Tor?", "🧊 Kein Tor mehr (Minute 60–90)"], key="scan_modus")
-    kein_tor = modus.startswith("🧊")
+    alle = st.toggle("Alle Ligen scannen (kostet mehr Abfragen)", value=not default, key=f"{kp}_alle")
+    wahl = ids if alle else st.multiselect("Ligen", ids, default=default or ids[:5], format_func=lambda i: ligen[i], key=f"{kp}_ligen")
     if kein_tor:
-        thr0 = st.slider("Mindest-Chance, dass kein Tor mehr fällt", 50, 85, 65, step=5, format="%d %%", key="scan_thr0") / 100
+        thr0 = st.slider("Mindest-Chance, dass kein Tor mehr fällt", 50, 85, 65, step=5, format="%d %%", key=f"{kp}_thr0") / 100
         lo, hi = 60, 90
     else:
-        fenster = st.radio("Zeitfenster", ["Minute 55–80 (deine Regel)", "Minute 20–41 (1. HZ)", "Alle Minuten"], key="scan_fenster")
-        thr = st.slider("Mindest-Überlegenheit: Wenn ein Tor fällt, dann zu mindestens … % durch ein Team", 55, 75, 60, step=5, format="%d %%", key="scan_thr") / 100
+        fenster = st.radio("Zeitfenster", ["Minute 55–80 (deine Regel)", "Minute 20–41 (1. HZ)", "Alle Minuten"], key=f"{kp}_fenster")
+        thr = st.slider("Mindest-Überlegenheit: Wenn ein Tor fällt, dann zu mindestens … % durch ein Team", 55, 75, 60, step=5, format="%d %%", key=f"{kp}_thr") / 100
         lo, hi = (MIN_FROM, MIN_TO) if fenster.startswith("Minute 55") else (20, 41) if fenster.startswith("Minute 20") else (0, 130)
     cand = [f for f in fx if f["league"].get("id", f["league"]["name"]) in wahl and lo <= int(f["fixture"]["status"].get("elapsed") or 0) <= hi
             and f["fixture"]["status"].get("short") not in ("HT", "BT", "P")]
     st.markdown(f'<p class="wr-small"><b>{len(cand)} Spiele</b> passen · ein Scan kostet ca. {len(cand)} Abfragen · API-Football übrig heute: {H(st.session_state.get("af_left", "?"))}</p>', unsafe_allow_html=True)
-    if st.button(f"🎯 {len(cand)} Spiele jetzt scannen", type="primary", use_container_width=True, key="scan_btn", disabled=not cand):
+    if st.button(f"{'🧊' if kein_tor else '🎯'} {len(cand)} Spiele jetzt scannen", type="primary", use_container_width=True, key=f"{kp}_btn", disabled=not cand):
         res, err = [], 0
         bar = st.progress(0.0, text="Scanne …")
         for k, f in enumerate(cand, 1):
@@ -1202,40 +1205,40 @@ def scan_tab(bank):
                 err += 1
             bar.progress(k / len(cand), text=f"Scanne {k}/{len(cand)} …")
         bar.empty()
-        st.session_state["scan_res"] = res
-        st.session_state["scan_err"] = err
-        st.session_state["scan_time"] = datetime.now(timezone.utc).astimezone().strftime("%H:%M")
+        st.session_state[f"{kp}_res"] = res
+        st.session_state[f"{kp}_err"] = err
+        st.session_state[f"{kp}_time"] = datetime.now(timezone.utc).astimezone().strftime("%H:%M")
         try:
             from zoneinfo import ZoneInfo
-            st.session_state["scan_time"] = datetime.now(ZoneInfo("Europe/Berlin")).strftime("%H:%M")
+            st.session_state[f"{kp}_time"] = datetime.now(ZoneInfo("Europe/Berlin")).strftime("%H:%M")
         except Exception:
             pass
-    res = st.session_state.get("scan_res")
+    res = st.session_state.get(f"{kp}_res")
     if res is None:
         st.markdown('<p class="wr-small">Tipp: alle 5 Minuten neu scannen reicht – die Statistik ändert sich nicht jede Sekunde.</p>', unsafe_allow_html=True)
         return
     res = [r for r in res if lo <= r["minute"] <= hi]
     if kein_tor:
-        nogoal_results(res, thr0, bank)
+        nogoal_results(res, thr0, bank, kp)
         return
     with_stats = [r for r in res if r["has_stats"]]
     dead = [r for r in with_stats if r["p1"] < 0.45]
     with_stats = [r for r in with_stats if r["p1"] >= 0.45]
     if dead:
-        st.markdown(f'<p class="wr-small">🧊 {len(dead)} Spiele ausgefiltert – dort fällt wahrscheinlich kein Tor mehr (unter 45 %). Siehe Modus „Kein Tor mehr“.</p>', unsafe_allow_html=True)
+        st.markdown(f'<p class="wr-small">🧊 {len(dead)} Spiele ausgefiltert – dort fällt wahrscheinlich kein Tor mehr (unter 45 %). Siehe Reiter „🧊 Kein Tor“.</p>', unsafe_allow_html=True)
     hits = sorted([r for r in with_stats if r["dom"] >= thr], key=lambda r: -(r["dom"] * 0.6 + r["best"] * 0.4))
     rest = sorted([r for r in with_stats if r["dom"] < thr], key=lambda r: -r["dom"])
     nost = [r for r in res if not r["has_stats"]]
-    err_txt = f' · {st.session_state.get("scan_err")} Fehler' if st.session_state.get("scan_err") else ""
-    st.markdown(f'<div class="wr-h2">Treffer: {len(hits)}</div><p class="wr-small">Scan von {H(st.session_state.get("scan_time", "?"))} Uhr · {len(res)} Spiele geprüft{err_txt}</p>'
+    err_txt = f' · {st.session_state.get(f"{kp}_err")} Fehler' if st.session_state.get(f"{kp}_err") else ""
+    st.markdown(f'<div class="wr-h2">Treffer: {len(hits)}</div><p class="wr-small">Scan von {H(st.session_state.get(f"{kp}_time", "?"))} Uhr · {len(res)} Spiele geprüft{err_txt}</p>'
                 + ("".join(scan_card(r, thr) for r in hits) if hits else '<div class="wr-status bad">Kein Team ist gerade klar überlegen – nichts erzwingen.</div>'),
                 unsafe_allow_html=True)
     for r in hits[:6]:
         f = r["f"]
         lab = f'{f["teams"]["home"]["name"]} – {f["teams"]["away"]["name"]}'
-        if st.button(f"Quoten prüfen: {lab}", key=f"scan_od_{r['fid']}", use_container_width=True):
-            st.session_state["scan_od"] = r["fid"]
-        if st.session_state.get("scan_od") == r["fid"]:
+        if st.button(f"Quoten prüfen: {lab}", key=f"{kp}_od_{r['fid']}", use_container_width=True):
+            st.session_state[f"{kp}_od"] = r["fid"]
+        if st.session_state.get(f"{kp}_od") == r["fid"]:
             try:
                 od = live_odds(r["fid"])
             except Exception as e:
@@ -1296,20 +1299,20 @@ def nogoal_card(r, thr0):
             + (f'<ul>{li}</ul>' if li else "") + '</div>')
 
 
-def nogoal_results(res, thr0, bank):
+def nogoal_results(res, thr0, bank, kp="ng"):
     with_stats = [r for r in res if r["has_stats"]]
     hits = sorted([r for r in with_stats if r["p0"] >= thr0], key=lambda r: (r["minute"] >= MIN_STOP, -r["p0"]))
     rest = sorted([r for r in with_stats if r["p0"] < thr0], key=lambda r: -r["p0"])
-    st.markdown(f'<div class="wr-h2">🧊 Kein Tor mehr: {len(hits)}</div><p class="wr-small">Scan von {H(st.session_state.get("scan_time", "?"))} Uhr · {len(res)} Spiele (Minute 60–90) geprüft · '
+    st.markdown(f'<div class="wr-h2">🧊 Kein Tor mehr: {len(hits)}</div><p class="wr-small">Scan von {H(st.session_state.get(f"{kp}_time", "?"))} Uhr · {len(res)} Spiele (Minute 60–90) geprüft · '
                 'Wette dazu: <b>Unter (aktueller Stand + 0,5)</b> oder „Nächstes Tor: Kein Tor“.</p>'
                 + ("".join(nogoal_card(r, thr0) for r in hits) if hits else '<div class="wr-status bad">Gerade kein Spiel ruhig genug – nichts erzwingen.</div>'),
                 unsafe_allow_html=True)
     for r in [x for x in hits if x["minute"] < MIN_STOP][:6]:
         f = r["f"]
         lab = f'{f["teams"]["home"]["name"]} – {f["teams"]["away"]["name"]}'
-        if st.button(f"Unter-Quote prüfen: {lab}", key=f"scan_un_{r['fid']}", use_container_width=True):
-            st.session_state["scan_un"] = r["fid"]
-        if st.session_state.get("scan_un") == r["fid"]:
+        if st.button(f"Unter-Quote prüfen: {lab}", key=f"{kp}_un_{r['fid']}", use_container_width=True):
+            st.session_state[f"{kp}_un"] = r["fid"]
+        if st.session_state.get(f"{kp}_un") == r["fid"]:
             try:
                 od = live_odds(r["fid"])
             except Exception as e:
