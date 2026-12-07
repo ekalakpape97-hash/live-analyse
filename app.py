@@ -615,9 +615,11 @@ def ui():
             f'<p class="wr-small">API-Football übrig heute: {left}{odds_left}</p>', unsafe_allow_html=True)
     bank = st.session_state.get("bank", 100.0)
 
-    tab_live, tab_scan, tab_ng, tab_pre = st.tabs(["🔴 Live", "🎯 Scanner", "🧊 Kein Tor", "📅 Heute"])
+    tab_live, tab_val, tab_scan, tab_ng, tab_pre = st.tabs(["🔴 Live", "💎 Value", "🎯 Scanner", "🧊 Kein Tor", "📅 Heute"])
     with tab_live:
         live_tab(bank)
+    with tab_val:
+        value_tab(bank)
     with tab_scan:
         scan_tab(bank)
     with tab_ng:
@@ -1335,6 +1337,186 @@ def nogoal_results(res, thr0, bank, kp="ng"):
     if nost:
         st.markdown(f'<p class="wr-small">{len(nost)} Spiele ohne Live-Statistik übersprungen.</p>', unsafe_allow_html=True)
     st.markdown('<p class="wr-small">Unter-Quoten sind spät oft unter 1,35 – dann lohnt es nicht. Ein Tor in der Nachspielzeit reicht zum Verlieren. Wetten ab 18.</p>', unsafe_allow_html=True)
+
+
+# ---------------- Value-Finder: alle Buchmacher gegen Pinnacle ----------------
+SHARP = ("pinnacle",)
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def odds_by_league(league, season, date):
+    out, page = [], 1
+    while True:
+        r = af_get("/odds", league=league, season=season, date=date, timezone="Europe/Berlin", page=page)
+        out += r
+        # API liefert 10 Spiele pro Seite; weniger = letzte Seite
+        if len(r) < 10 or page >= 5:
+            return out
+        page += 1
+
+
+def book_markets(bk):
+    """{(markt, auswahl): (quote, marge)} für einen Buchmacher, nur vollständige Märkte."""
+    res = {}
+    for bet in bk.get("bets", []):
+        pk, hz = pre_kind(norm(bet.get("name", "")))
+        if pk is None:
+            continue
+        groups = {}
+        for v in bet.get("values", []):
+            q = fnum(v.get("odd"))
+            if not q or q <= 1:
+                continue
+            aus, line = pre_sel(pk, v.get("value", ""))
+            if aus is None:
+                continue
+            groups.setdefault(line if pk == "goals over/under" else "x", []).append((aus, q))
+        for vals in groups.values():
+            need = 2 if pk in ("goals over/under", "both teams score") else 3
+            if len(vals) != need:
+                continue
+            ssum = sum(1 / q for _, q in vals)
+            nrm = 2.0 if pk == "double chance" else 1.0
+            marg = (ssum / nrm - 1) * 100
+            for aus, q in vals:
+                res[(("1. HZ " if hz else "") + PRE_MARKETS[pk], aus)] = (q, marg, (1 / q) / ssum * nrm)
+    return res
+
+
+def value_game(item, books_ok):
+    bks = item.get("bookmakers", [])
+    sharp = next((b for b in bks if norm(b.get("name", "")) in SHARP), None)
+    per = {b.get("name", ""): book_markets(b) for b in bks}
+    ref_name = sharp.get("name") if sharp else None
+    out = []
+    keys = set().union(*per.values()) if per else set()
+    for key in keys:
+        if ref_name and key in per.get(ref_name, {}):
+            p_fair, src = per[ref_name][key][2], "Pinnacle"
+        else:
+            fairs = [m[key][2] for n, m in per.items() if key in m]
+            if len(fairs) < 4:
+                continue
+            p_fair, src = sorted(fairs)[len(fairs) // 2], f"Median {len(fairs)} Buchm."
+        best = None
+        for n, m in per.items():
+            if key not in m or n == ref_name or (books_ok and n not in books_ok):
+                continue
+            q, marg, _ = m[key]
+            if best is None or q > best[1]:
+                best = (n, q, marg)
+        if not best:
+            continue
+        n, q, marg = best
+        if q < Q_HIDE:
+            continue
+        t = {"markt": key[0], "auswahl": key[1], "q": q, "book": n, "margin": marg, "p_market": p_fair, "p_model": None,
+             "value": (p_fair * q - 1) * 100, "src": src, "n_books": sum(1 for m in per.values() if key in m), "hz": key[0].startswith("1. HZ")}
+        t["lvl"], t["why_bad"], t["why_good"] = judge_value(t)
+        out.append(t)
+    return out, ref_name is not None
+
+
+def judge_value(t):
+    r, y, g = [], [], []
+    q, v = t["q"], t["value"]
+    if Q_MIN <= q <= Q_MAX:
+        g.append("Quote im Zielbereich")
+    elif q < Q_MIN:
+        y.append("Quote unter 1,40")
+    elif q <= 2.2:
+        y.append("Quote über 1,75 – Treffer eher unter 60 %")
+    else:
+        r.append("Quote zu hoch für den 60-%-Plan")
+    if v > 25:
+        r.append(f"Value +{de(v, 1)} % – zu schön, Quote wohl veraltet oder Fehler")
+    elif v >= VALUE_MIN:
+        g.append(f"Value +{de(v, 1)} % gegen {t['src']}")
+    elif v >= 2:
+        y.append(f"nur +{de(v, 1)} % gegen {t['src']} – knapp")
+    else:
+        r.append(f"Value {de(v, 1)} % – kein Vorteil")
+    if t["src"] != "Pinnacle":
+        y.append("kein Pinnacle – Vergleich mit Median der Buchmacher (schwächer)")
+    if t["margin"] is not None and t["margin"] > MARGE_MAX:
+        y.append(f"Buchmacher-Marge {de(t['margin'], 1)} % hoch")
+    if t["p_market"] < 0.55:
+        y.append(f"faire Chance nur {de(t['p_market'] * 100, 0)} %")
+    if t["hz"]:
+        y.append("1. HZ – höhere Schwankung")
+    lvl = "no" if r else "small" if y else "go"
+    return lvl, r + y, g
+
+
+def value_tab(bank):
+    st.markdown('<p class="wr-small">Vergleicht jede Quote aller Buchmacher mit der fairen Quote von <b>Pinnacle</b> (der schärfste Buchmacher, Marge rausgerechnet). '
+                'Liegt eine Quote mindestens 5 % drüber, ist das echter Value – egal welches Team.</p>', unsafe_allow_html=True)
+    tag = st.radio("Tag", ["Heute", "Morgen"], horizontal=True, label_visibility="collapsed", key="val_tag")
+    date = berlin_today(0 if tag == "Heute" else 1)
+    try:
+        fx = fixtures_by_date(date)
+    except Exception as e:
+        st.error(f"Spielplan konnte nicht geladen werden: {e}")
+        return
+    fx = [f for f in fx if f["fixture"]["status"].get("short") in ("NS", "TBD")]
+    ligen = {}
+    for f in fx:
+        lg = f["league"]
+        ligen[lg["id"]] = (f"{lg.get('country', '')} · {lg['name']}", lg.get("season"))
+    ids = sorted(ligen, key=lambda i: (TOP_LIGEN.index(i) if i in TOP_LIGEN else 99, ligen[i][0]))
+    default = [i for i in ids if i in TOP_LIGEN][:6] or ids[:3]
+    wahl = st.multiselect("Ligen (jede Liga kostet 1–2 Abfragen)", ids, default=default, format_func=lambda i: ligen[i][0], key="val_ligen")
+    n_games = sum(1 for f in fx if f["league"]["id"] in wahl)
+    meine = st.text_input("Meine Buchmacher (optional, mit Komma) – dann nur deren Quoten", placeholder="z. B. Bet365, Bwin, Unibet", key="val_books")
+    nur = st.toggle("Nur 1,40–1,75 und grün/gelb zeigen", value=True, key="val_nur")
+    st.markdown(f'<p class="wr-small"><b>{n_games} Spiele</b> in {len(wahl)} Ligen · API-Football übrig heute: {H(st.session_state.get("af_left", "?"))}</p>', unsafe_allow_html=True)
+    if st.button(f"💎 {n_games} Spiele nach Value durchsuchen", type="primary", use_container_width=True, key="val_btn", disabled=not n_games):
+        st.session_state["val_run"] = (date, tuple(wahl))
+    if st.session_state.get("val_run") != (date, tuple(wahl)):
+        return
+    names = {f["fixture"]["id"]: f for f in fx}
+    items, err = [], 0
+    with st.spinner("Hole Quoten aller Buchmacher …"):
+        for lid in wahl:
+            try:
+                items += odds_by_league(lid, ligen[lid][1], date)
+            except Exception:
+                err += 1
+    want = [norm(x) for x in meine.split(",") if x.strip()]
+    tips, with_pin, checked, all_books = [], 0, 0, set()
+    for it in items:
+        f = names.get(it["fixture"]["id"])
+        if not f:
+            continue
+        all_books |= {b.get("name", "") for b in it.get("bookmakers", [])}
+        ok = {b.get("name", "") for b in it.get("bookmakers", []) if any(w in norm(b.get("name", "")) for w in want)} if want else None
+        ts, has_pin = value_game(it, ok)
+        checked += 1
+        with_pin += has_pin
+        game = f'{f["teams"]["home"]["name"]} – {f["teams"]["away"]["name"]}'
+        for t in ts:
+            t["game"], t["time"] = game, f["fixture"]["date"][11:16]
+            t["markt"] = f'{t["time"]} {game} · {t["markt"]}'
+        tips += ts
+    order = {"go": 0, "small": 1, "no": 2}
+    tips.sort(key=lambda t: (order[t["lvl"]], -t["value"]))
+    good = [t for t in tips if t["lvl"] != "no" and t["value"] >= 2]
+    if nur:
+        good = [t for t in good if Q_MIN <= t["q"] <= Q_MAX or t["lvl"] == "go"]
+    st.markdown(f'<div class="wr-h2">💎 Value-Treffer: {sum(1 for t in good if t["lvl"] == "go")} grün · {sum(1 for t in good if t["lvl"] == "small")} gelb</div>'
+                f'<p class="wr-small">{checked} Spiele geprüft · {with_pin} mit Pinnacle-Quote · {len(all_books)} Buchmacher'
+                + (f' · {err} Liga-Fehler' if err else "") + '</p>', unsafe_allow_html=True)
+    if want and not any(any(w in norm(b) for w in want) for b in all_books):
+        st.markdown(f'<div class="wr-status bad">Deine Buchmacher wurden nicht gefunden. Verfügbar: {H(", ".join(sorted(all_books)))}</div>', unsafe_allow_html=True)
+    if not good:
+        st.markdown('<div class="wr-status bad">Kein Value gefunden. Das ist normal – vor dem Spiel sind die Quoten meist fair. Lieber nichts setzen als irgendwas.</div>', unsafe_allow_html=True)
+    else:
+        st.markdown("".join(tip_card(t, k, bank, f"bei {t['book']}") for k, t in enumerate(good[:15], 1)), unsafe_allow_html=True)
+    if all_books:
+        with st.expander("Welche Buchmacher sind dabei?"):
+            st.markdown(f'<p class="wr-small">{H(", ".join(sorted(all_books)))}</p>', unsafe_allow_html=True)
+    st.markdown('<p class="wr-small">So nutzen: Quote in deiner Buchmacher-App prüfen. Ist sie dort mindestens so hoch wie angezeigt, passt der Value. '
+                'Faire Quote = Pinnacle ohne Marge. Wetten ab 18.</p>', unsafe_allow_html=True)
 
 
 ui()
