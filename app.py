@@ -134,13 +134,17 @@ def pois(k, lam):
     return math.exp(-lam) * lam ** k / FACT[k]
 
 
+DC_RHO = -0.06   # Dixon-Coles: 0:0 und 1:1 kommen öfter vor als reines Poisson sagt
+
+
 def outcome(lh, la, gh, ga):
     pH = pD = pA = btts = 0.0
     tot = [0.0] * 21
+    tau = {(0, 0): 1 - lh * la * DC_RHO, (0, 1): 1 + lh * DC_RHO, (1, 0): 1 + la * DC_RHO, (1, 1): 1 - DC_RHO}
     for i in range(11):
         a = pois(i, lh)
         for j in range(11):
-            pr = a * pois(j, la)
+            pr = a * pois(j, la) * max(tau.get((i, j), 1.0), 0.0)
             tot[i + j] += pr
             h, w = gh + i, ga + j
             if h > w:
@@ -151,7 +155,44 @@ def outcome(lh, la, gh, ga):
                 pA += pr
             if h >= 1 and w >= 1:
                 btts += pr
-    return {"pH": pH, "pD": pD, "pA": pA, "tot": tot, "btts": btts}
+    z = sum(tot) or 1.0
+    return {"pH": pH / z, "pD": pD / z, "pA": pA / z, "tot": [x / z for x in tot], "btts": btts / z}
+
+
+# ---------------- Druck der letzten Minuten (Momentum) ----------------
+@st.cache_resource
+def snap_store():
+    return {}
+
+
+def _snap(S):
+    g = lambda side, k: (S[side].get(k) or 0)
+    return {side: {"xg": S[side].get("expected_goals"), "sot": g(side, "Shots on Goal"), "shots": g(side, "Total Shots"),
+                   "box": g(side, "Shots insidebox"), "cor": g(side, "Corner Kicks")} for side in ("home", "away")}
+
+
+def momentum(fid, minute, S):
+    """Vergleicht mit einem früheren Stand (8–25 Min. alt) -> Werte der letzten Minuten, sonst None."""
+    if not fid:
+        return None
+    hist = snap_store().get(fid, [])
+    old = [h for h in hist if 8 <= minute - h[0] <= 25]
+    if not old:
+        return None
+    m0, s0 = old[0]
+    now = _snap(S)
+    d = {side: {k: ((now[side][k] or 0) - (s0[side][k] or 0)) if now[side][k] is not None and s0[side][k] is not None else None
+                for k in now[side]} for side in now}
+    return {"win": minute - m0, "d": d}
+
+
+def record_snap(fid, minute, S):
+    if not fid or not (S["home"] or S["away"]):
+        return
+    hist = snap_store().setdefault(fid, [])
+    if not hist or hist[-1][0] != minute:
+        hist.append((minute, _snap(S)))
+        del hist[:-40]
 
 
 def stat_map(stats_resp, home_id):
@@ -164,8 +205,8 @@ def stat_map(stats_resp, home_id):
     return out
 
 
-def model(minute, gh, ga, S):
-    """Erwartete Resttore aus Spielzeit und Live-Statistik."""
+def model(minute, gh, ga, S, fid=None):
+    """Erwartete Resttore aus Spielzeit, Live-Statistik, Druck der letzten Minuten und Spielstand."""
     minute = max(1, min(minute, 120))
     end = 95 if minute < 90 else minute + 4
     cum = lambda t: t + 0.3 * t * t / 90          # später im Spiel fallen mehr Tore
@@ -182,7 +223,18 @@ def model(minute, gh, ga, S):
     if minute >= 10:
         parts.append(((sot / minute * 90) / 8.5, 0.35))
         shots = g(h, "Total Shots") + g(a, "Total Shots")
-        parts.append(((shots / minute * 90) / 24, 0.15))
+        parts.append(((shots / minute * 90) / 24, 0.1))
+        box = g(h, "Shots insidebox") + g(a, "Shots insidebox")
+        if box:
+            parts.append(((box / minute * 90) / 15, 0.15))
+    mo = momentum(fid, minute, S)
+    if mo:
+        dd, win = mo["d"], mo["win"]
+        if dd["home"]["xg"] is not None and dd["away"]["xg"] is not None:
+            parts.append((((dd["home"]["xg"] + dd["away"]["xg"]) / win * 90) / LIGA_TORE, 0.35))
+        parts.append((((dd["home"]["sot"] + dd["away"]["sot"]) / win * 90) / 8.5, 0.25))
+        notes.append(f"Druck letzte {win} Min.: Torschüsse {dd['home']['sot']:.0f}:{dd['away']['sot']:.0f}"
+                     + (f", xG {de(dd['home']['xg'])}:{de(dd['away']['xg'])}" if dd["home"]["xg"] is not None and dd["away"]["xg"] is not None else ""))
     tempo = 1.0
     if parts:
         w = sum(p[1] for p in parts)
@@ -198,12 +250,32 @@ def model(minute, gh, ga, S):
         sh.append((g(h, "Shots on Goal") / (g(h, "Shots on Goal") + g(a, "Shots on Goal")), 0.3))
     poss = g(h, "Ball Possession")
     if poss:
-        sh.append((poss / 100, 0.2))
+        sh.append((poss / 100, 0.15))
+    if g(h, "Shots insidebox") + g(a, "Shots insidebox") > 0:
+        sh.append((g(h, "Shots insidebox") / (g(h, "Shots insidebox") + g(a, "Shots insidebox")), 0.15))
+    if g(h, "Corner Kicks") + g(a, "Corner Kicks") >= 4:
+        sh.append((g(h, "Corner Kicks") / (g(h, "Corner Kicks") + g(a, "Corner Kicks")), 0.05))
+    if mo:
+        dh, da = mo["d"]["home"], mo["d"]["away"]
+        if dh["xg"] is not None and da["xg"] is not None and dh["xg"] + da["xg"] > 0.1:
+            sh.append((dh["xg"] / (dh["xg"] + da["xg"]), 0.35))
+        elif dh["sot"] + da["sot"] > 0:
+            sh.append((dh["sot"] / (dh["sot"] + da["sot"]), 0.25))
     share = 0.53
     if sh:
         w = sum(x[1] for x in sh)
         live_share = sum(x[0] * x[1] for x in sh) / w
         share = 0.4 * 0.53 + 0.6 * (0.5 + (live_share - 0.5) * 0.8)
+    # Spielstand: wer knapp hinten liegt, drückt am Ende; bei 2+ Toren Vorsprung wird es ruhiger
+    diff = gh - ga
+    if minute >= 65 and abs(diff) == 1:
+        tempo *= 1.08
+        share += -0.05 if diff > 0 else 0.05
+        notes.append("knapper Spielstand – der Verlierer drückt")
+    elif minute >= 60 and abs(diff) >= 2:
+        tempo *= 0.9
+        notes.append("klarer Vorsprung – Spiel wird oft ruhiger")
+    tempo = min(max(tempo, 0.5), 1.8)
     share = min(max(share, 0.1), 0.9)
     lam = LIGA_TORE * frac * tempo
     rh, ra = int(g(h, "Red Cards")), int(g(a, "Red Cards"))
@@ -212,8 +284,12 @@ def model(minute, gh, ga, S):
     if rh or ra:
         notes.append(f"Rote Karten {rh}:{ra}")
     o = outcome(lh, la, gh, ga)
+    record_snap(fid, minute, S)
+    shots_all = g(h, "Total Shots") + g(a, "Total Shots")
+    pts = (minute >= 30) + (shots_all >= 10) + (xg_h is not None and xg_a is not None) + (mo is not None)
+    sicher = "hoch" if pts >= 3 else "mittel" if pts == 2 else "niedrig"
     return {"lh": lh, "la": la, "lam": lh + la, "o": o, "p0": o["tot"][0], "tempo": tempo, "share": share,
-            "g": gh + ga, "notes": notes, "sot": sot}
+            "g": gh + ga, "notes": notes, "sot": sot, "mo": mo, "sicher": sicher}
 
 
 def p_model(m, market, value, handicap):
@@ -588,6 +664,108 @@ def rank_block(title, tips, bank, qlab=lambda t: "Live-Quote", empty="Kein Tipp 
             st.markdown("".join(tip_card(t, 0, bank, qlab(t)) for t in no), unsafe_allow_html=True)
 
 
+def stat_tips(m, minute=None, gh=0, ga=0, mh=None, home="Heim", away="Auswärts"):
+    """Tipps nur aus der Statistik: Chance, faire Quote, Mindestquote (+5 %)."""
+    o, g = m["o"], m["g"]
+    tot = o["tot"]
+    c = []
+    add = lambda mk, aus, p, hz=False: c.append({"markt": mk, "auswahl": aus, "p": p, "hz": hz})
+    if minute is None:   # vor dem Spiel
+        for line in (1.5, 2.5, 3.5):
+            k = int(line)
+            add("Über/Unter", f"Über {de(line, 1)}", 1 - sum(tot[: k + 1]))
+            add("Über/Unter", f"Unter {de(line, 1)}", sum(tot[: k + 1]))
+    else:
+        add("Über/Unter", f"Über {de(g + 0.5, 1)} (noch ein Tor)", 1 - tot[0])
+        add("Über/Unter", f"Über {de(g + 1.5, 1)}", 1 - tot[0] - tot[1])
+        add("Über/Unter", f"Unter {de(g + 1.5, 1)}", tot[0] + tot[1])
+        add("Über/Unter", f"Unter {de(g + 2.5, 1)}", sum(tot[:3]))
+        lam = m["lam"] or 1
+        add("Nächstes Tor", home, m["lh"] / lam * (1 - m["p0"]))
+        add("Nächstes Tor", away, m["la"] / lam * (1 - m["p0"]))
+    add("Endergebnis", "1 (Heim)", o["pH"])
+    add("Endergebnis", "X", o["pD"])
+    add("Endergebnis", "2 (Auswärts)", o["pA"])
+    add("Doppelte Chance", "1X", o["pH"] + o["pD"])
+    add("Doppelte Chance", "X2", o["pD"] + o["pA"])
+    add("Doppelte Chance", "12", o["pH"] + o["pA"])
+    if not (gh >= 1 and ga >= 1):
+        add("Beide treffen", "Ja", o["btts"])
+        add("Beide treffen", "Nein", 1 - o["btts"])
+    if mh:
+        hg = mh["g"]
+        add("1. HZ Über/Unter", f"Über {de(hg + 0.5, 1)}", 1 - mh["p0"], True)
+        add("1. HZ Über/Unter", f"Unter {de(hg + 1.5, 1)}", mh["o"]["tot"][0] + mh["o"]["tot"][1], True)
+        add("1. HZ Ergebnis", "X", mh["o"]["pD"], True)
+    out = []
+    for t in c:
+        p = min(max(t["p"], 0.001), 0.999)
+        t["p"], t["fair"], t["min_q"] = p, 1 / p, 1.05 / p
+        t["lvl"], t["why_bad"], t["why_good"] = judge_stat(t, minute, m.get("sicher", "mittel"))
+        out.append(t)
+    order = {"go": 0, "small": 1, "no": 2}
+    # Beste zuerst: Ampel, dann nah an deinem Zielbereich (Chance 60–72 %), dann höhere Chance
+    out.sort(key=lambda t: (order[t["lvl"]], abs(t["p"] - 0.66), -t["p"]))
+    return out
+
+
+def judge_stat(t, minute, sicher):
+    r, y, g = [], [], []
+    p, mq = t["p"], t["min_q"]
+    if mq < Q_MIN:
+        y.append(f"sehr wahrscheinlich ({de(p * 100, 0)} %), aber die Quote liegt meist unter 1,40")
+    elif mq <= Q_MAX:
+        g.append(f"Chance {de(p * 100, 0)} % – Mindestquote {de(mq)} passt zu deinem Plan")
+    elif p >= 0.5:
+        y.append(f"Chance nur {de(p * 100, 0)} % – unter deinem 60-%-Ziel")
+    else:
+        r.append(f"Chance nur {de(p * 100, 0)} %")
+    if sicher == "niedrig":
+        y.append("Datenlage dünn (früh im Spiel / wenig Statistik)")
+    elif sicher == "hoch":
+        g.append("Datenlage gut")
+    if minute is not None:
+        if t["hz"]:
+            if minute >= 42:
+                r.append(f"Minute {minute} – kurz vor der Pause")
+            elif minute < 20:
+                y.append("1. HZ erst ab Minute 20")
+        elif minute >= MIN_STOP:
+            r.append(f"Minute {minute} – letzte 5 Minuten")
+        elif minute < MIN_FROM:
+            y.append(f"Minute {minute} – erst ab Minute 55 setzen")
+        elif minute > MIN_TO:
+            y.append(f"Minute {minute} – nach 80 nur klein")
+    lvl = "no" if r else "small" if y else "go"
+    return lvl, r + y, g
+
+
+def stat_card(t, k, bank):
+    reasons = "".join(f'<li class="{"r" if t["lvl"] == "no" else "y"}">{H(x)}</li>' for x in t["why_bad"]) + "".join(f'<li class="g">{H(x)}</li>' for x in t["why_good"])
+    num_html = f'<span class="wr-no">{k}</span>' if k else ""
+    stake_txt = de(bank_stake(t["lvl"], bank)) + " €" if t["lvl"] != "no" else "–"
+    return (f'<div class="wr-tip {t["lvl"]}"><h4>{num_html}<span class="wr-amp {t["lvl"]}">{AMP[t["lvl"]]}</span>{H(t["markt"])}: <b>{H(t["auswahl"])}</b></h4>'
+            f'<div class="wr-q">{de(t["p"] * 100, 0)} %<small>Chance (Statistik)</small></div>'
+            '<div class="wr-chips">'
+            f'<div><span>Faire Quote</span><b>{de(t["fair"])}</b></div>'
+            f'<div><span>Mindestquote</span><b class="g">{de(t["min_q"])}</b></div>'
+            f'<div><span>Einsatz</span><b>{stake_txt}</b></div></div>'
+            f'<div class="wr-small" style="grid-column:1/-1">Nur setzen, wenn deine Quote mindestens <b>{de(t["min_q"])}</b> ist.</div>'
+            f'<ul>{reasons}</ul></div>')
+
+
+def stat_block(tips, bank, sicher, title="📊 Statistik-Tipps (ohne Quoten)"):
+    good = [t for t in tips if t["lvl"] != "no" and 0.5 <= t["p"] <= 0.92][:6]
+    rest = [t for t in tips if t not in good and t["p"] >= 0.5]
+    st.markdown(f'<div class="wr-h2">{title}</div><p class="wr-small">Nur aus Statistik gerechnet · Datenlage: <b>{H(sicher)}</b> · '
+                'Mindestquote = faire Quote + 5 %. Liegt deine Quote darunter: nicht setzen.</p>'
+                + ("".join(stat_card(t, k, bank) for k, t in enumerate(good, 1)) if good else '<div class="wr-status bad">Kein Statistik-Tipp passt gerade zu deinen Regeln.</div>'),
+                unsafe_allow_html=True)
+    if rest:
+        with st.expander(f"Weitere {len(rest)} Wetten mit Chance ab 50 %"):
+            st.markdown("".join(stat_card(t, 0, bank) for t in rest), unsafe_allow_html=True)
+
+
 def ui():
     st.markdown(CSS, unsafe_allow_html=True)
     st.markdown('<div class="wr-title">⚽ Live-Analyse</div><p class="wr-lead">Live-Spiele, Statistik und Quoten – automatisch, mit Ampel nach deinen Regeln.</p>', unsafe_allow_html=True)
@@ -659,17 +837,17 @@ def live_tab(bank):
     with st.spinner("Hole Statistik und Live-Quoten …"):
         try:
             S = stat_map(fixture_stats(fid), f["teams"]["home"]["id"])
-            od = live_odds(fid)
+            od = live_odds(fid) if st.session_state.get("live_odds_on") else []
         except Exception as e:
             st.error(f"Fehler beim Laden: {e}")
             return
         pin = {}
-        if ODDS_KEY:
+        if ODDS_KEY and st.session_state.get("live_odds_on"):
             try:
                 pin = pinnacle_map(home, away)
             except Exception:
                 pin = {}
-    m = model(minute, gh, ga, S)
+    m = model(minute, gh, ga, S, fid)
     nh = m["lh"] / m["lam"] * (1 - m["p0"]) * 100 if m["lam"] else 0
     na = m["la"] / m["lam"] * (1 - m["p0"]) * 100 if m["lam"] else 0
     p1 = 1 - m["p0"]
@@ -712,6 +890,11 @@ def live_tab(bank):
     notes = f'<p class="wr-small">{H(" · ".join(m["notes"]))}</p>' if m["notes"] else ""
     st.markdown(f'<div class="wr-h2">Wer ist besser?</div><div class="wr-card">{rows or "Keine Statistik für dieses Spiel."}{notes}</div>', unsafe_allow_html=True)
 
+    stat_block(stat_tips(m, minute, gh, ga, mh, home, away), bank, m["sicher"])
+    if not m["mo"]:
+        st.markdown('<p class="wr-small">💡 Tipp: Analysiere dasselbe Spiel nach 8–10 Minuten noch mal – dann rechnet die App den <b>Druck der letzten Minuten</b> mit ein.</p>', unsafe_allow_html=True)
+    if not st.toggle("📈 Zusätzlich mit Buchmacher-Quoten vergleichen", value=False, key="live_odds_on"):
+        return
     tips = analyse(od, m, minute, pin, mh)
     if not od:
         st.markdown('<div class="wr-status bad">Für dieses Spiel gibt es gerade keine Live-Quoten (Markt gesperrt oder Liga nicht abgedeckt). Die Prognose oben gilt trotzdem.</div>', unsafe_allow_html=True)
@@ -792,8 +975,29 @@ def pre_model(pred):
     base = LIGA_TORE / 2
     lh = ((hf if hf else base * 1.1) + (aa if aa else base * 1.1)) / 2
     la = ((af if af else base * 0.9) + (ha if ha else base * 0.9)) / 2
+    # Form der letzten 5 Spiele (25 %) und etwas zum Ligaschnitt ziehen (Zufall in kleinen Stichproben)
+    def l5(team, kind):
+        try:
+            return fnum(team["last_5"]["goals"][kind]["average"])
+        except (KeyError, TypeError):
+            return None
+    f_hf, f_ha, f_af, f_aa = l5(th, "for"), l5(th, "against"), l5(ta, "for"), l5(ta, "against")
+    if None not in (f_hf, f_aa):
+        lh = 0.75 * lh + 0.25 * (f_hf + f_aa) / 2
+    if None not in (f_af, f_ha):
+        la = 0.75 * la + 0.25 * (f_af + f_ha) / 2
+    lh = 0.85 * lh + 0.15 * base * 1.08
+    la = 0.85 * la + 0.15 * base * 0.92
     lh, la = min(max(lh, 0.2), 4.0), min(max(la, 0.2), 4.0)
     o = outcome(lh, la, 0, 0)
+    def played(team):
+        try:
+            return int(team["league"]["fixtures"]["played"]["total"] or 0)
+        except (KeyError, TypeError, ValueError):
+            return 0
+    n_pl = min(played(th), played(ta))
+    known = all(x is not None for x in (hf, ha, af, aa))
+    sicher = "hoch" if known and n_pl >= 10 and f_hf is not None else "mittel" if known and n_pl >= 5 else "niedrig"
     def mix(a, b):
         xs = [x for x in (a, b) if x is not None]
         return (sum(xs) / len(xs) * 0.7 + HT_SHARE * 0.3) if xs else HT_SHARE
@@ -802,7 +1006,7 @@ def pre_model(pred):
     o1 = outcome(lh1, la1, 0, 0)
     ht = {"lh": lh1, "la": la1, "lam": lh1 + la1, "o": o1, "g": 0, "p0": o1["tot"][0], "share": (lh1 + la1) / (lh + la)}
     return {"lh": lh, "la": la, "lam": lh + la, "o": o, "g": 0, "p0": o["tot"][0], "ht": ht,
-            "known": all(x is not None for x in (hf, ha, af, aa))}
+            "known": known, "sicher": sicher}
 
 
 PLAIN_KEY = {"Over/Under": "goals over/under", "Match Winner": "match winner", "Both Teams Score": "both teams score", "Double Chance": "double chance"}
@@ -1103,6 +1307,9 @@ def pre_tab(bank):
                   f' – Tor vor der Pause in {sum(1 for g in ht_g if g > 0)} von {len(ht_g)}')
     st.markdown(f'<p class="wr-small">{H(extra)}</p>', unsafe_allow_html=True)
 
+    # Statistik-Tipps ohne Quoten
+    stat_block(stat_tips(m, None, 0, 0, m["ht"], home, away), bank, m["sicher"], "📊 Statistik-Tipps vor dem Spiel (ohne Quoten)")
+
     # Live-Plan
     st.markdown('<div class="wr-h2">Plan fürs Live-Spiel</div><div class="wr-card"><ul style="margin:0;padding-left:18px">'
                 + "".join(f"<li>{H(x)}</li>" for x in live_plan(m, home, away)) + '</ul></div>', unsafe_allow_html=True)
@@ -1128,7 +1335,7 @@ def scan_one(f):
     fid, minute = f["fixture"]["id"], int(f["fixture"]["status"].get("elapsed") or 0)
     gh, ga = int(f["goals"]["home"] or 0), int(f["goals"]["away"] or 0)
     S = stat_map(fixture_stats(fid), f["teams"]["home"]["id"])
-    m = model(minute, gh, ga, S)
+    m = model(minute, gh, ga, S, fid)
     p1 = 1 - m["p0"]
     nh = m["lh"] / m["lam"] * p1 if m["lam"] else 0
     na = m["la"] / m["lam"] * p1 if m["lam"] else 0
