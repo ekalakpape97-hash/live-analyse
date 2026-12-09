@@ -40,6 +40,11 @@ def secret(name):
 AF_KEY = str(secret("APIFOOTBALL_KEY")).strip().strip('"').strip("'").strip("“”„").strip()
 ODDS_KEY = secret("ODDS_API_KEY")
 PASSWORT = secret("APP_PASSWORT")
+_clean = lambda x: str(x or "").strip().strip('"').strip("'").strip("“”„").strip()
+CLAUDE_KEY = _clean(secret("ANTHROPIC_API_KEY"))
+GEMINI_KEY = _clean(secret("GEMINI_API_KEY"))
+CLAUDE_MODEL = _clean(secret("CLAUDE_MODEL")) or "claude-haiku-5-5"
+GEMINI_MODEL = _clean(secret("GEMINI_MODEL")) or "gemini-flash-latest"
 
 # ---------------- Regeln ----------------
 Q_MIN, Q_MAX, Q_HIDE = 1.40, 1.75, 1.35
@@ -797,9 +802,11 @@ def ui():
 
     quick_check(bank)
 
-    tab_live, tab_val, tab_scan, tab_ng, tab_pre = st.tabs(["🔴 Live", "💎 Value", "🎯 Scanner", "🧊 Kein Tor", "📅 Heute"])
+    tab_live, tab_chat, tab_val, tab_scan, tab_ng, tab_pre = st.tabs(["🔴 Live", "💬 Fragen", "💎 Value", "🎯 Scanner", "🧊 Kein Tor", "📅 Heute"])
     with tab_live:
         live_tab(bank)
+    with tab_chat:
+        chat_tab(bank)
     with tab_val:
         value_tab(bank)
     with tab_scan:
@@ -1913,6 +1920,145 @@ def quick_check(bank):
     if st.button("Schnell-Check schließen", key="qc_close"):
         st.session_state["qc_active"] = None
         st.rerun()
+
+
+# ---------------- 💬 Fragen: KI-Chat zu einem Live-Spiel ----------------
+CHAT_SYSTEM = """Du bist ein ehrlicher Fußball-Live-Wett-Analyst. Antworte immer auf Deutsch, kurz, direkt, mit Stichpunkten.
+Nutze NUR die Spieldaten unten (Live-Statistik, Modell-Chancen, Quoten). Erfinde keine Fakten (keine Aufstellungen, Verletzungen, News, Spielerstatistiken), die nicht in den Daten stehen – sag dann ehrlich, dass du das nicht weißt.
+Regeln des Nutzers: Quote 1,40–1,75; Marge bis 7 % ok, über 9 % nicht wetten; nur Minute 55–80, ab Minute 85 nie; 1. Halbzeit nur Minute 20–41;
+Value ab +5 % (Chance × Quote − 1); Einsatz 1–2 % der Bankroll (grün 2 %, gelb 1 %); max. 3 Wetten am Tag; Stopp nach 3 Verlusten; keine Kombiwetten; Ziel ~60 % Trefferquote.
+Wenn nach einem Tipp gefragt wird: nenne höchstens 1–2 Wetten, jeweils mit Chance laut Modell, fairer Quote, Mindestquote (faire Quote × 1,05) und Einsatz in Euro. Wenn nichts zu den Regeln passt, sag klar „lieber nicht wetten“.
+Erkläre kurz das Warum mit Zahlen aus den Daten (xG, Torschüsse, Druck der letzten Minuten, Tempo, Spielstand).
+Versprich nie Gewinne; das Modell ist eine Schätzung. Kein Druck zum Wetten."""
+
+
+def llm_answer(system, history):
+    """history: [{'role': 'user'|'assistant', 'content': str}], letzter Eintrag = user."""
+    if CLAUDE_KEY:
+        r = requests.post("https://api.anthropic.com/v1/messages", timeout=60,
+                          headers={"x-api-key": CLAUDE_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"},
+                          json={"model": CLAUDE_MODEL, "max_tokens": 900, "system": system, "messages": history})
+        if r.status_code >= 400:
+            raise RuntimeError(f"Claude-API {r.status_code}: {r.text[:300]}")
+        js = r.json()
+        return "".join(b.get("text", "") for b in js.get("content", []) if b.get("type") == "text").strip()
+    if GEMINI_KEY:
+        contents = [{"role": "model" if h["role"] == "assistant" else "user", "parts": [{"text": h["content"]}]} for h in history]
+        r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent", timeout=60,
+                          headers={"x-goog-api-key": GEMINI_KEY, "content-type": "application/json"},
+                          json={"system_instruction": {"parts": [{"text": system}]}, "contents": contents})
+        if r.status_code >= 400:
+            raise RuntimeError(f"Gemini-API {r.status_code}: {r.text[:300]}")
+        js = r.json()
+        parts = ((js.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+        return "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+    raise RuntimeError("Kein KI-Key eingetragen.")
+
+
+def game_context(f, bank, with_odds):
+    """Alle Spieldaten als Text für die KI."""
+    fid, minute = f["fixture"]["id"], int(f["fixture"]["status"].get("elapsed") or 0)
+    gh, ga = int(f["goals"]["home"] or 0), int(f["goals"]["away"] or 0)
+    home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
+    S = stat_map(fixture_stats(fid), f["teams"]["home"]["id"])
+    m = model(minute, gh, ga, S, fid)
+    short = f["fixture"]["status"].get("short")
+    mh = model_ht(minute, gh, ga, m) if (short == "1H" or (short in (None, "LIVE") and minute <= 45)) else None
+    o = m["o"]
+    lam = m["lam"] or 1
+    L = [f"SPIEL: {home} (Heim) {gh}:{ga} {away} (Auswärts) · {f['league'].get('country', '')} {f['league']['name']} · Minute {minute} · Status {short}",
+         f"BANKROLL: {de(bank)} € → Einsatz grün {de(bank_stake('go', bank))} €, gelb {de(bank_stake('small', bank))} €",
+         "LIVE-STATISTIK (Heim : Auswärts):"]
+    for k in sorted(set(S["home"]) | set(S["away"])):
+        L.append(f"- {k}: {S['home'].get(k)} : {S['away'].get(k)}")
+    if not (S["home"] or S["away"]):
+        L.append("- keine Live-Statistik verfügbar")
+    L += ["MODELL (Statistik):",
+          f"- erwartete Resttore {de(lam)}, Tempo {de(m['tempo'])}×, Datenlage {m['sicher']}",
+          f"- noch ein Tor {de((1 - m['p0']) * 100, 0)} %, kein Tor mehr {de(m['p0'] * 100, 0)} %",
+          f"- nächstes Tor: {home} {de(m['lh'] / lam * (1 - m['p0']) * 100, 0)} %, {away} {de(m['la'] / lam * (1 - m['p0']) * 100, 0)} %",
+          f"- Endstand: 1 {de(o['pH'] * 100, 0)} %, X {de(o['pD'] * 100, 0)} %, 2 {de(o['pA'] * 100, 0)} %, beide treffen {de(o['btts'] * 100, 0)} %",
+          f"- Gesamttore-Verteilung (weitere Tore 0/1/2/3+): " + " / ".join(de(x * 100, 0) + " %" for x in (o["tot"][0], o["tot"][1], o["tot"][2], 1 - sum(o["tot"][:3])))]
+    if m["notes"]:
+        L.append("- Hinweise: " + "; ".join(m["notes"]))
+    if mh:
+        L.append(f"- 1. Halbzeit: Tor bis Pause {de((1 - mh['p0']) * 100, 0)} %, HZ 1/X/2 {de(mh['o']['pH'] * 100, 0)}/{de(mh['o']['pD'] * 100, 0)}/{de(mh['o']['pA'] * 100, 0)} %")
+    L.append("STATISTIK-TIPPS (Chance · faire Quote · Mindestquote · Ampel):")
+    for t in stat_tips(m, minute, gh, ga, mh, home, away)[:12]:
+        L.append(f"- {t['markt']}: {t['auswahl']} · {de(t['p'] * 100, 0)} % · {de(t['fair'])} · {de(t['min_q'])} · {AMP[t['lvl']]}")
+    if with_odds:
+        od = live_odds(fid)
+        tips = [t for t in analyse(od, m, minute, None, mh) if t["value"] is not None] if od else []
+        if tips:
+            L.append("LIVE-QUOTEN (Quote · Value · Marge · Ampel · Gründe):")
+            for t in tips[:20]:
+                L.append(f"- {t['markt']}: {t['auswahl']} @ {de(t['q'])} · Value {de(t['value'], 1)} % · Marge {de(t['margin'], 1) if t['margin'] is not None else '?'} % · {AMP[t['lvl']]} · {'; '.join(t['why_bad'][:2])}")
+        else:
+            L.append("LIVE-QUOTEN: keine verfügbar")
+    return "\n".join(L)
+
+
+def chat_tab(bank):
+    if not (CLAUDE_KEY or GEMINI_KEY):
+        st.markdown(
+            '<div class="wr-card"><b>Für den Chat braucht die App einen KI-Schlüssel.</b>'
+            '<ol style="margin:8px 0 0;padding-left:18px">'
+            '<li><b>Gratis:</b> aistudio.google.com öffnen → mit Google anmelden → <b>Get API key</b> → Key kopieren.</li>'
+            '<li>Streamlit: deine App → ⋮ → <b>Settings → Secrets</b> → neue Zeile:<br><code>GEMINI_API_KEY = "dein-key"</code> → <b>Save</b>.</li>'
+            '<li>Oder mit Claude (kostet wenige Cent pro Frage): Key von console.anthropic.com als <code>ANTHROPIC_API_KEY = "…"</code> eintragen.</li>'
+            '</ol></div>', unsafe_allow_html=True)
+        return
+    try:
+        fx = live_fixtures()
+    except Exception as e:
+        st.error(f"Live-Spiele konnten nicht geladen werden: {e}")
+        return
+    if not fx:
+        st.markdown('<div class="wr-card"><b>Gerade keine Live-Spiele.</b></div>', unsafe_allow_html=True)
+        return
+    suche = st.text_input("Spiel suchen", placeholder="z. B. Bayern", key="chat_suche")
+    if suche.strip():
+        w = toks(suche)
+        fx = [f for f in fx if any(x in norm(f["teams"]["home"]["name"] + " " + f["teams"]["away"]["name"]) for x in w)] or fx
+    fx = sorted(fx, key=lambda f: (f["league"].get("id") not in TOP_LIGEN, -(f["fixture"]["status"].get("elapsed") or 0)))
+    lab = [f"{f['fixture']['status'].get('elapsed') or 0}' {f['teams']['home']['name']} {f['goals']['home']}:{f['goals']['away']} {f['teams']['away']['name']} · {f['league']['name']}" for f in fx]
+    i = st.selectbox("Live-Spiel", range(len(fx)), format_func=lambda k: lab[k], key="chat_spiel")
+    f = fx[i]
+    fid = f["fixture"]["id"]
+    with_odds = st.toggle("Live-Quoten mitschicken (1 Abfrage mehr)", value=True, key="chat_odds")
+    chats = st.session_state.setdefault("chats", {})
+    hist = chats.setdefault(fid, [])
+    st.markdown(f'<p class="wr-small">KI: {"Claude" if CLAUDE_KEY else "Gemini"} · Jede Frage holt die aktuellen Spieldaten neu.</p>', unsafe_allow_html=True)
+    quick = None
+    cols = st.columns(3)
+    for c, (lbl, qtext) in zip(cols, [("Was soll ich wetten?", "Was soll ich jetzt wetten? Gibt es Value nach meinen Regeln?"),
+                                      ("Fällt noch ein Tor?", "Fällt noch ein Tor und wer schießt es eher?"),
+                                      ("Wer ist besser?", "Welches Team ist gerade besser und warum?")]):
+        if c.button(lbl, key=f"chat_q_{lbl}", use_container_width=True):
+            quick = qtext
+    for h in hist:
+        with st.chat_message(h["role"]):
+            st.markdown(h["content"])
+    frage = st.chat_input("Frag etwas zu diesem Spiel …", key="chat_input") or quick
+    if frage:
+        with st.chat_message("user"):
+            st.markdown(frage)
+        with st.chat_message("assistant"):
+            with st.spinner("Analysiere …"):
+                try:
+                    ctx = game_context(f, bank, with_odds)
+                    msgs = (hist + [{"role": "user", "content": frage}])[-10:]
+                    while msgs and msgs[0]["role"] != "user":
+                        msgs = msgs[1:]
+                    ans = llm_answer(CHAT_SYSTEM + "\n\nAKTUELLE SPIELDATEN:\n" + ctx, msgs) or "(keine Antwort)"
+                except Exception as e:
+                    ans = f"⚠️ Fehler: {e}"
+            st.markdown(ans)
+        hist += [{"role": "user", "content": frage}, {"role": "assistant", "content": ans}]
+    if hist and st.button("Chat leeren", key="chat_clear"):
+        chats[fid] = []
+        st.rerun()
+    st.markdown('<p class="wr-small">Die KI kennt nur die Live-Daten dieses Spiels – keine News oder Aufstellungen. Quote vor dem Setzen prüfen. Wetten ab 18.</p>', unsafe_allow_html=True)
 
 
 ui()
