@@ -477,6 +477,8 @@ def analyse(odds_resp, m, minute, pin=None, m_ht=None):
                 q = fnum(v["odd"])
                 p_mk = (1 / q) / base if full else (1 / q) / 1.06
                 pm = p_model(mm, plain, v["value"], v.get("handicap"))
+                if pm is not None and (pm > 0.995 or pm < 0.005):
+                    continue   # Markt schon entschieden (z. B. Über 0,5 bei 1:0)
                 mkt = ("1. HZ " if hz else "") + market_de(plain)
                 lab = label(v["value"], None if mkt == "Nächstes Tor" else v.get("handicap"))
                 pin_p = pin.get((mkt, lab)) if pin and not hz else None
@@ -792,6 +794,8 @@ def ui():
             '<p class="wr-small">Quote 1,40–1,75 · Marge ≤ 7 % (über 9 % rot) · Minute 55–80 · Value ≥ 5 % · max. 3 Wetten/Tag · Stopp nach 3 Verlusten · keine Kombis</p>'
             f'<p class="wr-small">API-Football übrig heute: {left}{odds_left}</p>', unsafe_allow_html=True)
     bank = st.session_state.get("bank", 100.0)
+
+    quick_check(bank)
 
     tab_live, tab_val, tab_scan, tab_ng, tab_pre = st.tabs(["🔴 Live", "💎 Value", "🎯 Scanner", "🧊 Kein Tor", "📅 Heute"])
     with tab_live:
@@ -1656,6 +1660,10 @@ def judge_value(t):
 
 
 def value_tab(bank):
+    modus = st.radio("Wann?", ["🔴 Live (Quote gegen Live-Statistik)", "📅 Vor dem Spiel (gegen Pinnacle)"], horizontal=False, key="val_modus")
+    if modus.startswith("🔴"):
+        live_value(bank)
+        return
     st.markdown('<p class="wr-small">Vergleicht jede Quote aller Buchmacher mit der fairen Quote von <b>Pinnacle</b> (der schärfste Buchmacher, Marge rausgerechnet). '
                 'Liegt eine Quote mindestens 5 % drüber, ist das echter Value – egal welches Team.</p>', unsafe_allow_html=True)
     tag = st.radio("Tag", ["Heute", "Morgen"], horizontal=True, label_visibility="collapsed", key="val_tag")
@@ -1724,6 +1732,187 @@ def value_tab(bank):
             st.markdown(f'<p class="wr-small">{H(", ".join(sorted(all_books)))}</p>', unsafe_allow_html=True)
     st.markdown('<p class="wr-small">So nutzen: Quote in deiner Buchmacher-App prüfen. Ist sie dort mindestens so hoch wie angezeigt, passt der Value. '
                 'Faire Quote = Pinnacle ohne Marge. Wetten ab 18.</p>', unsafe_allow_html=True)
+
+
+def live_value(bank):
+    st.markdown('<p class="wr-small">Scannt alle passenden Live-Spiele: Live-Statistik (xG, Torschüsse, Druck, Spielstand) gegen die Live-Quote. '
+                'Value = Chance laut Statistik × Quote − 1. Kostet 2 Abfragen pro Spiel.</p>', unsafe_allow_html=True)
+    try:
+        fx = live_fixtures()
+    except Exception as e:
+        st.error(f"Live-Spiele konnten nicht geladen werden: {e}")
+        return
+    if not fx:
+        st.markdown('<div class="wr-card"><b>Gerade keine Live-Spiele.</b></div>', unsafe_allow_html=True)
+        return
+    ligen = {}
+    for f in fx:
+        lg = f["league"]
+        ligen[lg.get("id", lg["name"])] = f"{lg.get('country', '')} · {lg['name']}"
+    ids = sorted(ligen, key=lambda i: (TOP_LIGEN.index(i) if i in TOP_LIGEN else 99, ligen[i]))
+    default = [i for i in ids if i in TOP_LIGEN] or ids[:5]
+    wahl = st.multiselect("Ligen", ids, default=default, format_func=lambda i: ligen[i], key="lv_ligen")
+    fenster = st.radio("Zeitfenster", ["Minute 55–80 (deine Regel)", "Minute 20–41 (1. HZ)", "Alle Minuten"], key="lv_fenster")
+    lo, hi = (MIN_FROM, MIN_TO) if fenster.startswith("Minute 55") else (20, 41) if fenster.startswith("Minute 20") else (0, 130)
+    cand = [f for f in fx if f["league"].get("id", f["league"]["name"]) in wahl and lo <= int(f["fixture"]["status"].get("elapsed") or 0) <= hi
+            and f["fixture"]["status"].get("short") not in ("HT", "BT", "P")]
+    st.markdown(f'<p class="wr-small"><b>{len(cand)} Spiele</b> passen · Scan kostet ca. {2 * len(cand)} Abfragen · übrig heute: {H(st.session_state.get("af_left", "?"))}</p>', unsafe_allow_html=True)
+    if st.button(f"💎 {len(cand)} Live-Spiele nach Value durchsuchen", type="primary", use_container_width=True, key="lv_btn", disabled=not cand):
+        found, checked, no_odds, err = [], 0, 0, 0
+        bar = st.progress(0.0, text="Scanne …")
+        for k, f in enumerate(cand, 1):
+            try:
+                fid, minute = f["fixture"]["id"], int(f["fixture"]["status"].get("elapsed") or 0)
+                gh, ga = int(f["goals"]["home"] or 0), int(f["goals"]["away"] or 0)
+                home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
+                S = stat_map(fixture_stats(fid), f["teams"]["home"]["id"])
+                if not (S["home"] or S["away"]):
+                    checked += 1
+                    continue
+                m = model(minute, gh, ga, S, fid)
+                short = f["fixture"]["status"].get("short")
+                mh = model_ht(minute, gh, ga, m) if (short == "1H" or (short in (None, "LIVE") and minute <= 45)) else None
+                od = live_odds(fid)
+                checked += 1
+                if not od:
+                    no_odds += 1
+                    continue
+                for t in analyse(od, m, minute, None, mh):
+                    if t["value"] is None or t["value"] < 2:
+                        continue
+                    if m["sicher"] == "niedrig" and t["lvl"] == "go":
+                        t["lvl"] = "small"
+                        t["why_bad"].append("Datenlage dünn")
+                    t["game"] = f"{home} {gh}:{ga} {away}"
+                    t["minute"] = minute
+                    t["markt"] = f"{minute}' {home} {gh}:{ga} {away} · {t['markt']}"
+                    found.append(t)
+            except Exception:
+                err += 1
+            bar.progress(k / len(cand), text=f"Scanne {k}/{len(cand)} …")
+        bar.empty()
+        order = {"go": 0, "small": 1, "no": 2}
+        found.sort(key=lambda t: (order[t["lvl"]], -t["value"]))
+        try:
+            from zoneinfo import ZoneInfo
+            ts = datetime.now(ZoneInfo("Europe/Berlin")).strftime("%H:%M")
+        except Exception:
+            ts = "?"
+        st.session_state["lv_res"] = {"found": found, "checked": checked, "no_odds": no_odds, "err": err, "time": ts}
+    res = st.session_state.get("lv_res")
+    if not res:
+        st.markdown('<p class="wr-small">Tipp: alle 5–10 Minuten neu scannen. Ein Spiel zweimal im Abstand von 8+ Minuten zu scannen, bringt den „Druck der letzten Minuten“ ins Modell.</p>', unsafe_allow_html=True)
+        return
+    found = res["found"]
+    good = [t for t in found if t["lvl"] != "no"]
+    one = {}
+    for t in good:   # pro Spiel höchstens 2 Tipps, damit nicht ein Spiel die Liste füllt
+        one.setdefault(t["game"], [])
+        if len(one[t["game"]]) < 2:
+            one[t["game"]].append(t)
+    good = sorted([t for ts in one.values() for t in ts], key=lambda t: ({"go": 0, "small": 1}[t["lvl"]], -t["value"]))
+    st.markdown(f'<div class="wr-h2">💎 Live-Value: {sum(1 for t in good if t["lvl"] == "go")} grün · {sum(1 for t in good if t["lvl"] == "small")} gelb</div>'
+                f'<p class="wr-small">Scan von {H(res["time"])} Uhr · {res["checked"]} Spiele geprüft · {res["no_odds"]} ohne Live-Quoten'
+                + (f' · {res["err"]} Fehler' if res["err"] else "") + '</p>'
+                + ("".join(tip_card(t, k, bank) for k, t in enumerate(good[:12], 1)) if good else
+                   '<div class="wr-status bad">Gerade kein Live-Value. Nichts erzwingen – in 5–10 Minuten neu scannen.</div>'),
+                unsafe_allow_html=True)
+    st.markdown('<p class="wr-small">Live-Quoten ändern sich schnell: vor dem Setzen in deiner App prüfen. Ist deine Quote niedriger, Value neu rechnen '
+                '(Chance × Quote − 1). Über +25 % ist meist ein Fehler oder eine veraltete Quote. Wetten ab 18.</p>', unsafe_allow_html=True)
+
+
+# ---------------- ⚡ Schnell-Check: Team eintippen -> alle Quoten auf Value ----------------
+def quick_check(bank):
+    st.markdown('<div class="wr-h2" style="margin-top:4px">⚡ Schnell-Check</div>', unsafe_allow_html=True)
+    c1, c2 = st.columns([3, 1])
+    with c1:
+        q = st.text_input("Team eingeben", placeholder="z. B. Bayern", key="qc_q", label_visibility="collapsed")
+    with c2:
+        go = st.button("Check", type="primary", use_container_width=True, key="qc_btn")
+    if go and q.strip():
+        st.session_state["qc_active"] = q.strip()
+    active = st.session_state.get("qc_active")
+    if not active:
+        return
+    if q.strip() and q.strip() != active:
+        return
+    try:
+        fx = live_fixtures()
+    except Exception as e:
+        st.error(f"Live-Spiele konnten nicht geladen werden: {e}")
+        return
+    words = toks(active)
+    hits = [f for f in fx if any(w in norm(f["teams"]["home"]["name"] + " " + f["teams"]["away"]["name"]) for w in words)]
+    if not hits:
+        st.markdown(f'<div class="wr-status bad">Kein Live-Spiel mit „{H(active)}“ gefunden. Spiel noch nicht angefangen? Dann im Reiter 📅 Heute schauen.</div>', unsafe_allow_html=True)
+        if st.button("Schnell-Check schließen", key="qc_close0"):
+            st.session_state["qc_active"] = None
+            st.rerun()
+        return
+    if len(hits) > 1:
+        lab = [f"{f['fixture']['status'].get('elapsed') or 0}' {f['teams']['home']['name']} {f['goals']['home']}:{f['goals']['away']} {f['teams']['away']['name']}" for f in hits]
+        k = st.selectbox("Mehrere Spiele gefunden", range(len(hits)), format_func=lambda i: lab[i], key="qc_pick")
+        f = hits[k]
+    else:
+        f = hits[0]
+    fid, minute = f["fixture"]["id"], int(f["fixture"]["status"].get("elapsed") or 0)
+    gh, ga = int(f["goals"]["home"] or 0), int(f["goals"]["away"] or 0)
+    home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
+    with st.spinner("Hole Statistik und alle Live-Quoten …"):
+        try:
+            S = stat_map(fixture_stats(fid), f["teams"]["home"]["id"])
+            od = live_odds(fid)
+        except Exception as e:
+            st.error(f"Fehler beim Laden: {e}")
+            return
+    m = model(minute, gh, ga, S, fid)
+    short = f["fixture"]["status"].get("short")
+    mh = model_ht(minute, gh, ga, m) if (short == "1H" or (short in (None, "LIVE") and minute <= 45)) else None
+    o = m["o"]
+    st.markdown(
+        '<div class="wr-card">'
+        f'<div class="wr-game"><span class="h">{H(home)}</span> {gh}:{ga} <span class="a">{H(away)}</span></div>'
+        f'<div class="wr-meta">{H(f["league"]["name"])} · <b>{minute}\'</b> · Datenlage {H(m["sicher"])}</div>'
+        '<div class="wr-kpis">'
+        f'<div><span>Noch ein Tor</span><b>{de((1 - m["p0"]) * 100, 0)} %</b></div>'
+        f'<div><span>Erwartete Resttore</span><b>{de(m["lam"])}</b></div>'
+        f'<div><span>Endstand 1 / X / 2</span><b>{de(o["pH"] * 100, 0)} / {de(o["pD"] * 100, 0)} / {de(o["pA"] * 100, 0)} %</b></div>'
+        f'<div><span>Tempo</span><b>{de(m["tempo"])}×</b></div>'
+        '</div>'
+        + (f'<p class="wr-small">{H(" · ".join(m["notes"]))}</p>' if m["notes"] else "")
+        + '</div>', unsafe_allow_html=True)
+    if not S["home"] and not S["away"]:
+        st.markdown('<div class="wr-status bad">Für dieses Spiel gibt es keine Live-Statistik – Value kann nicht sicher berechnet werden.</div>', unsafe_allow_html=True)
+    tips = analyse(od, m, minute, None, mh) if od else []
+    tips = [t for t in tips if t["value"] is not None]
+    if not od:
+        st.markdown('<div class="wr-status bad">Gerade keine Live-Quoten (Markt gesperrt oder Liga nicht abgedeckt). Unten kannst du deine eigene Quote prüfen.</div>', unsafe_allow_html=True)
+    else:
+        tips.sort(key=lambda t: ({"go": 0, "small": 1, "no": 2}[t["lvl"]], -t["value"]))
+        n_val = sum(1 for t in tips if t["value"] >= VALUE_MIN)
+        st.markdown(f'<p class="wr-small">{len(tips)} Quoten geprüft · {n_val} mit Value ab +5 %</p>', unsafe_allow_html=True)
+        rank_block(f"Alle Quoten nach Value – {H(home)} vs {H(away)}", tips, bank, empty="Keine Quote in diesem Spiel hat gerade Value – nicht setzen.")
+
+    # Meine Quote
+    st.markdown('<div class="wr-h2">✍️ Meine Quote prüfen</div>', unsafe_allow_html=True)
+    opts = {}
+    for t in stat_tips(m, minute, gh, ga, mh, home, away):
+        opts[f'{t["markt"]}: {t["auswahl"]}'] = (t["p"], t["hz"])
+    keys = list(opts)
+    pick = st.selectbox("Wette", keys, key="qc_mine_pick")
+    myq = st.number_input("Deine Quote", min_value=1.01, max_value=50.0, value=1.60, step=0.01, format="%.2f", key="qc_mine_q")
+    p, hz = opts[pick]
+    v = (p * myq - 1) * 100
+    t = {"markt": pick.split(": ")[0], "auswahl": pick.split(": ", 1)[1], "q": myq, "margin": None, "p_market": p, "p_model": p,
+         "value": v, "pin_value": None, "hz": hz}
+    t["lvl"], t["why_bad"], t["why_good"] = judge(t, minute, hz)
+    t["why_bad"] = [x for x in t["why_bad"] if not x.startswith("Marge unbekannt")]
+    if t["lvl"] == "small" and not t["why_bad"]:
+        t["lvl"] = "go"
+    st.markdown(tip_card(t, 0, bank, "deine Quote"), unsafe_allow_html=True)
+    if st.button("Schnell-Check schließen", key="qc_close"):
+        st.session_state["qc_active"] = None
+        st.rerun()
 
 
 ui()
