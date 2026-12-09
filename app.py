@@ -1943,15 +1943,40 @@ def llm_answer(system, history):
         js = r.json()
         return "".join(b.get("text", "") for b in js.get("content", []) if b.get("type") == "text").strip()
     if GEMINI_KEY:
+        import time
         contents = [{"role": "model" if h["role"] == "assistant" else "user", "parts": [{"text": h["content"]}]} for h in history]
-        r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent", timeout=60,
-                          headers={"x-goog-api-key": GEMINI_KEY, "content-type": "application/json"},
-                          json={"system_instruction": {"parts": [{"text": system}]}, "contents": contents})
-        if r.status_code >= 400:
-            raise RuntimeError(f"Gemini-API {r.status_code}: {r.text[:300]}")
-        js = r.json()
-        parts = ((js.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
-        return "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+        models = [GEMINI_MODEL] + [x for x in ("gemini-flash-lite-latest", "gemini-flash-latest", "gemini-3.5-flash-lite") if x != GEMINI_MODEL]
+        last = ""
+        for k, mdl in enumerate(models):
+            for attempt in range(2):
+                try:
+                    r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent", timeout=60,
+                                      headers={"x-goog-api-key": GEMINI_KEY, "content-type": "application/json"},
+                                      json={"system_instruction": {"parts": [{"text": system}]}, "contents": contents})
+                except requests.RequestException as e:
+                    last = str(e)
+                    time.sleep(1.5)
+                    continue
+                if r.status_code in (429, 500, 502, 503, 504):
+                    last = f"{mdl}: {r.status_code}"
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                if r.status_code == 404:          # Modell gibt es nicht (mehr) -> nächstes
+                    last = f"{mdl}: nicht gefunden"
+                    break
+                if r.status_code in (400, 401, 403) and "key" in r.text.lower():
+                    raise RuntimeError("Der Gemini-Key wird nicht akzeptiert. In Streamlit → Settings → Secrets prüfen (eine Zeile, gerade Anführungszeichen).")
+                if r.status_code >= 400:
+                    raise RuntimeError(f"Gemini-API {r.status_code}: {r.text[:200]}")
+                js = r.json()
+                parts = ((js.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+                txt = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+                if txt:
+                    return txt + ("" if k == 0 else f"\n\n_(Ersatzmodell {mdl}, weil das Hauptmodell überlastet war)_")
+                last = f"{mdl}: leere Antwort"
+                break
+        raise RuntimeError("Google Gemini ist gerade überlastet (Gratis-Tarif). Bitte in 1–2 Minuten noch mal fragen. "
+                           f"[{last}]")
     raise RuntimeError("Kein KI-Key eingetragen.")
 
 
