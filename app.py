@@ -2308,40 +2308,61 @@ def bm_scan_game(f):
 
 
 def bm_tab(bank):
-    st.markdown('<div class="wr-card"><b>So denkt der Buchmacher:</b> faire Chance schätzen → Marge drauf → dem Markt folgen. '
-                '<b>Seine Schwächen:</b> Überreaktion nach Toren, stille Dominanz bei 0:0 zu spät erkannt, Quoten hinken dem Druck der letzten Minuten hinterher. '
-                '<p class="wr-small" style="margin:6px 0 0">Dieser Reiter vergleicht seine Chance (aus der Quote, Marge raus) mit deiner Statistik, verfolgt die Quotenbewegung '
-                'und zeigt nur Wetten, wo er vermutlich falsch liegt. Fällt eine Quote stark, warnt er: dann weiß der Markt meist mehr.</p></div>', unsafe_allow_html=True)
+    with st.expander("ℹ️ Wie denkt der Buchmacher?"):
+        st.markdown('<div class="wr-card"><b>So denkt der Buchmacher:</b> faire Chance schätzen → Marge drauf → dem Markt folgen. '
+                    '<b>Seine Schwächen:</b> Überreaktion nach Toren, stille Dominanz bei 0:0 zu spät erkannt, Quoten hinken dem Druck der letzten Minuten hinterher. '
+                    '<p class="wr-small" style="margin:6px 0 0">Dieser Reiter vergleicht seine Chance (aus der Quote, Marge raus) mit deiner Statistik, verfolgt die Quotenbewegung '
+                    'und zeigt nur Wetten, wo er vermutlich falsch liegt. Fällt eine Quote stark, warnt er: dann weiß der Markt meist mehr.</p></div>', unsafe_allow_html=True)
+    c1, c2 = st.columns(2)
+    with c1:
+        st.toggle("Alle Ligen (mehr Abfragen)", value=False, key="bm_alle")
+    with c2:
+        auto = st.toggle("Auto alle 3 Min.", value=True, key="bm_auto")
+    st.radio("Zeitfenster", ["Minute 55–80 (deine Regel)", "Minute 20–41 (1. HZ)", "Alle Minuten"], key="bm_fenster", horizontal=False)
+    frag = getattr(st, "fragment", None)
+    if auto and frag:
+        frag(run_every=180)(bm_body)(bank, True)
+    else:
+        bm_body(bank, st.button("🏦 Jetzt prüfen", type="primary", use_container_width=True, key="bm_btn"))
+
+
+def bm_scan_all(cand):
+    games, err = [], 0
+    for f in cand:
+        try:
+            g = bm_scan_game(f)
+            if g:
+                games.append(g)
+        except Exception:
+            err += 1
+    try:
+        from zoneinfo import ZoneInfo
+        ts = datetime.now(ZoneInfo("Europe/Berlin")).strftime("%H:%M")
+    except Exception:
+        ts = ""
+    st.session_state["bm_res"] = {"games": games, "err": err, "time": ts}
+
+
+def bm_body(bank, run):
     try:
         fx = live_fixtures()
     except Exception as e:
         st.error(f"Live-Spiele konnten nicht geladen werden: {e}")
         return
-    alle = st.toggle("Alle Ligen (mehr Abfragen)", value=False, key="bm_alle")
-    fenster = st.radio("Zeitfenster", ["Minute 55–80 (deine Regel)", "Minute 20–41 (1. HZ)", "Alle Minuten"], key="bm_fenster", horizontal=False)
+    alle = st.session_state.get("bm_alle", False)
+    fenster = st.session_state.get("bm_fenster", "Minute 55–80")
     lo, hi = (MIN_FROM, MIN_TO) if fenster.startswith("Minute 55") else (20, 41) if fenster.startswith("Minute 20") else (0, 130)
     cand = [f for f in fx if (alle or f["league"].get("id") in TOP_LIGEN) and lo <= int(f["fixture"]["status"].get("elapsed") or 0) <= hi
             and f["fixture"]["status"].get("short") not in ("HT", "BT", "P")][:15]
-    st.markdown(f'<p class="wr-small"><b>{len(cand)} Spiele</b> · kostet ca. {2 * len(cand)} Abfragen · übrig: {H(st.session_state.get("af_left", "?"))} · '
-                'Zweimal im Abstand von ein paar Minuten prüfen → dann sieht die App auch die Quotenbewegung.</p>', unsafe_allow_html=True)
-    if st.button(f"🏦 {len(cand)} Spiele mit Buchmacher-Blick prüfen", type="primary", use_container_width=True, key="bm_btn", disabled=not cand):
-        games, err = [], 0
-        bar = st.progress(0.0, text="Denke wie ein Buchmacher …")
-        for k, f in enumerate(cand, 1):
-            try:
-                g = bm_scan_game(f)
-                if g:
-                    games.append(g)
-            except Exception:
-                err += 1
-            bar.progress(k / len(cand), text=f"Prüfe {k}/{len(cand)} …")
-        bar.empty()
-        try:
-            from zoneinfo import ZoneInfo
-            ts = datetime.now(ZoneInfo("Europe/Berlin")).strftime("%H:%M")
-        except Exception:
-            ts = ""
-        st.session_state["bm_res"] = {"games": games, "err": err, "time": ts}
+    if not cand:
+        st.markdown(f'<div class="wr-card"><b>Gerade kein passendes Live-Spiel</b> ({len(fx)} Spiele weltweit live). '
+                    '<p class="wr-small">Anderes Zeitfenster oder „Alle Ligen“ wählen. Die Seite prüft automatisch weiter.</p></div>', unsafe_allow_html=True)
+        return
+    if run:
+        with st.spinner(f"Denke wie ein Buchmacher … ({len(cand)} Spiele)"):
+            bm_scan_all(cand)
+    st.markdown(f'<p class="wr-small"><b>{len(cand)} Spiele</b> geprüft · ca. {2 * len(cand)} Abfragen pro Durchlauf · übrig: {H(st.session_state.get("af_left", "?"))} · '
+                'ab dem 2. Durchlauf sieht die App auch die Quotenbewegung.</p>', unsafe_allow_html=True)
     res = st.session_state.get("bm_res")
     if not res:
         return
