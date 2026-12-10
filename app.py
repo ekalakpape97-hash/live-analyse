@@ -802,7 +802,7 @@ def ui():
 
     quick_check(bank)
 
-    tab_ov, tab_live, tab_chat, tab_val, tab_scan, tab_ng, tab_pre = st.tabs(["🏠 Übersicht", "🔴 Live", "💬 Fragen", "💎 Value", "🎯 Scanner", "🧊 Kein Tor", "📅 Heute"])
+    tab_ov, tab_live, tab_bm, tab_chat, tab_val, tab_scan, tab_pre = st.tabs(["🏠 Übersicht", "🔴 Live", "🏦 Buchmacher", "💬 Fragen", "💎 Value", "🎯 Scanner", "📅 Heute"])
     with tab_ov:
         overview_tab(bank)
     with tab_live:
@@ -813,8 +813,8 @@ def ui():
         value_tab(bank)
     with tab_scan:
         scan_tab(bank)
-    with tab_ng:
-        scan_tab(bank, kein_tor=True)
+    with tab_bm:
+        bm_tab(bank)
     with tab_pre:
         pre_tab(bank)
 
@@ -1447,7 +1447,7 @@ def scan_tab(bank, kein_tor=False):
     dead = [r for r in with_stats if r["p1"] < 0.45]
     with_stats = [r for r in with_stats if r["p1"] >= 0.45]
     if dead:
-        st.markdown(f'<p class="wr-small">🧊 {len(dead)} Spiele ausgefiltert – dort fällt wahrscheinlich kein Tor mehr (unter 45 %). Siehe Reiter „🧊 Kein Tor“.</p>', unsafe_allow_html=True)
+        st.markdown(f'<p class="wr-small">🧊 {len(dead)} Spiele ausgefiltert – dort fällt wahrscheinlich kein Tor mehr (unter 45 %). Die prüft der Reiter „🏦 Buchmacher“ auf Unter-Chancen.</p>', unsafe_allow_html=True)
     hits = sorted([r for r in with_stats if r["dom"] >= thr], key=lambda r: -(r["dom"] * 0.6 + r["best"] * 0.4))
     rest = sorted([r for r in with_stats if r["dom"] < thr], key=lambda r: -r["dom"])
     nost = [r for r in res if not r["has_stats"]]
@@ -2191,6 +2191,197 @@ def overview_tab(bank):
         frag(run_every=120)(overview_body)()
     else:
         overview_body()
+
+
+# ---------------- 🏦 Buchmacher-Blick: denkt wie der Buchmacher, sucht seine Schwachstellen ----------------
+@st.cache_resource
+def odds_store():
+    return {}
+
+
+def track_odds(fid, minute, tips):
+    """Merkt sich jede Quote -> (erste Quote, Minute) und liefert Veränderung in %."""
+    store = odds_store()
+    for t in tips:
+        key = (fid, t["markt"], t["auswahl"])
+        hist = store.setdefault(key, [])
+        if not hist or hist[-1][0] != minute:
+            hist.append((minute, t["q"]))
+            del hist[:-30]
+        first = next((h for h in hist if minute - h[0] <= 15), hist[0])
+        t["q_first"], t["q_first_min"] = first[1], first[0]
+        t["q_move"] = (t["q"] / first[1] - 1) * 100 if first[1] else 0.0
+
+
+def last_event(f, kinds=("Goal", "Card")):
+    """Letztes Tor / letzte Rote Karte aus den Live-Daten (falls die API sie mitliefert)."""
+    ev = [e for e in (f.get("events") or []) if e.get("type") in kinds and (e.get("type") != "Card" or "red" in norm(e.get("detail", "")))]
+    if not ev:
+        return None
+    e = max(ev, key=lambda e: ((e.get("time") or {}).get("elapsed") or 0) + ((e.get("time") or {}).get("extra") or 0) / 100)
+    return {"type": e.get("type"), "min": (e.get("time") or {}).get("elapsed") or 0, "team": (e.get("team") or {}).get("name", "")}
+
+
+def bm_judge(t, minute, m, ev):
+    """Buchmacher-Sicht: wo liegt der Buchmacher daneben, wo weiß er vermutlich mehr?"""
+    pros, cons = [], []
+    edge = (t["p_model"] - t["p_market"]) * 100
+    v = t["value"]
+    if edge >= 4:
+        pros.append(f"Buchmacher sieht {de(t['p_market'] * 100, 0)} %, Statistik {de(t['p_model'] * 100, 0)} % → er unterschätzt das um {de(edge, 0)} Punkte")
+    elif edge <= -10:
+        cons.append(f"Buchmacher sieht {de(t['p_market'] * 100, 0)} %, Statistik nur {de(t['p_model'] * 100, 0)} % – er weiß hier evtl. mehr")
+    mv = t.get("q_move", 0.0)
+    if t.get("q_first") and abs(mv) >= 3:
+        if mv <= -8 and edge < 8:
+            cons.append(f"Quote fällt stark ({de(t['q_first'])} → {de(t['q'])}) – vermutlich Profi-Geld, nicht dagegen wetten")
+        elif mv <= -3:
+            pros.append(f"Quote fällt ({de(t['q_first'])} → {de(t['q'])}) – der Markt geht in deine Richtung, früh sein lohnt")
+        elif mv >= 5 and edge >= 0:
+            pros.append(f"Quote steigt ({de(t['q_first'])} → {de(t['q'])}), obwohl die Statistik dafür spricht – Buchmacher hinkt hinterher")
+    if ev and 0 <= minute - ev["min"] <= 10:
+        if ev["type"] == "Goal":
+            pros.append(f"Tor vor {minute - ev['min']} Min. ({ev['team']}) – Buchmacher überreagieren oft direkt nach Toren") if edge > 0 else \
+                cons.append(f"Tor vor {minute - ev['min']} Min. – Markt noch unruhig, Quote kann springen")
+        else:
+            cons.append(f"Rote Karte vor {minute - ev['min']} Min. ({ev['team']}) – Lage unklar, Modell kennt Platzverweise nur grob")
+    if m.get("mo"):
+        pros.append("Druck der letzten Minuten ist eingerechnet – das bilden Live-Quoten oft zu langsam ab") if edge > 0 else None
+    if t["margin"] is not None and t["margin"] > MARGE_MAX:
+        cons.append(f"Marge {de(t['margin'], 1)} % – Buchmacher kassiert hier zu viel")
+    if v is not None and v > 25:
+        cons.append(f"Value {de(v, 0)} % ist zu schön – Quote wohl veraltet oder Markt gleich gesperrt")
+    if t["q"] >= 3 and edge > 0:
+        cons.append("Außenseiter-Quote: Buchmacher setzen die meist zu niedrig – nur kleiner Vorteil real")
+    return edge, pros, cons
+
+
+def bm_card(t, k, bank):
+    lvl = t["bm_lvl"]
+    num_html = f'<span class="wr-no">{k}</span>' if k else ""
+    mv = t.get("q_move", 0.0)
+    trend = "–" if not t.get("q_first") or abs(mv) < 1 else (f"▼ {de(mv, 0)} %" if mv < 0 else f"▲ +{de(mv, 0)} %")
+    stake_txt = de(bank_stake(lvl, bank)) + " €" if lvl != "no" else "–"
+    li = "".join(f'<li class="g">{H(x)}</li>' for x in t["bm_pros"]) + "".join(f'<li class="{"r" if lvl == "no" else "y"}">{H(x)}</li>' for x in t["bm_cons"]) \
+        + "".join(f'<li class="y">{H(x)}</li>' for x in t["why_bad"][:2] if not x.startswith("Statistik "))
+    return (f'<div class="wr-tip {lvl}"><h4>{num_html}<span class="wr-amp {lvl}">{AMP[lvl]}</span>{H(t["game"])} · {H(t["markt"])}: <b>{H(t["auswahl"])}</b></h4>'
+            f'<div class="wr-q">{de(t["q"])}<small>Live-Quote</small></div>'
+            '<div class="wr-chips">'
+            f'<div><span>Buchmacher</span><b>{de(t["p_market"] * 100, 0)} %</b></div>'
+            f'<div><span>Statistik</span><b>{de(t["p_model"] * 100, 0)} %</b></div>'
+            f'<div><span>Value</span><b class="{"g" if (t["value"] or 0) >= VALUE_MIN else ""}">{"+" if (t["value"] or 0) >= 0 else ""}{de(t["value"], 1)} %</b></div>'
+            f'<div><span>Quote-Trend</span><b>{H(trend)}</b></div>'
+            f'<div><span>Mindestquote</span><b>{de(1.05 / t["p_model"]) if t["p_model"] else "–"}</b></div>'
+            f'<div><span>Einsatz</span><b>{stake_txt}</b></div></div>'
+            f'<ul>{li}</ul></div>')
+
+
+def bm_scan_game(f):
+    fid, minute = f["fixture"]["id"], int(f["fixture"]["status"].get("elapsed") or 0)
+    gh, ga = int(f["goals"]["home"] or 0), int(f["goals"]["away"] or 0)
+    home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
+    S = stat_map(fixture_stats(fid), f["teams"]["home"]["id"])
+    if not (S["home"] or S["away"]):
+        return None
+    m = model(minute, gh, ga, S, fid)
+    short = f["fixture"]["status"].get("short")
+    mh = model_ht(minute, gh, ga, m) if (short == "1H" or (short in (None, "LIVE") and minute <= 45)) else None
+    od = live_odds(fid)
+    tips = [t for t in analyse(od, m, minute, None, mh) if t["value"] is not None and t["p_model"] is not None] if od else []
+    track_odds(fid, minute, tips)
+    ev = last_event(f)
+    game = f"{minute}' {home} {gh}:{ga} {away}"
+    for t in tips:
+        edge, pros, cons = bm_judge(t, minute, m, ev)
+        t["game"], t["edge"], t["bm_pros"], t["bm_cons"] = game, edge, pros, cons
+        hard = [x for x in cons if "Profi-Geld" in x or "weiß hier evtl. mehr" in x or "zu schön" in x or "kassiert" in x]
+        if hard or t["lvl"] == "no" or (t["value"] or 0) < 2 or edge < 2:
+            t["bm_lvl"] = "no"
+        elif t["lvl"] == "go" and (t["value"] or 0) >= VALUE_MIN and edge >= 4 and not cons:
+            t["bm_lvl"] = "go"
+        else:
+            t["bm_lvl"] = "small"
+        t["bm_score"] = (t["value"] or 0) + edge * 0.5 + len(pros) * 2 - len(cons) * 4
+    # Zusammenfassung: wie sieht der Buchmacher das Spiel vs. Statistik?
+    over = next((t for t in tips if t["markt"] == "Über/Unter" and t["auswahl"].startswith(f"Über {de(gh + ga + 0.5, 1)}")), None)
+    return {"f": f, "m": m, "tips": tips, "ev": ev, "has_odds": bool(od), "over": over, "game": game, "home": home, "away": away}
+
+
+def bm_tab(bank):
+    st.markdown('<div class="wr-card"><b>So denkt der Buchmacher:</b> faire Chance schätzen → Marge drauf → dem Markt folgen. '
+                '<b>Seine Schwächen:</b> Überreaktion nach Toren, stille Dominanz bei 0:0 zu spät erkannt, Quoten hinken dem Druck der letzten Minuten hinterher. '
+                '<p class="wr-small" style="margin:6px 0 0">Dieser Reiter vergleicht seine Chance (aus der Quote, Marge raus) mit deiner Statistik, verfolgt die Quotenbewegung '
+                'und zeigt nur Wetten, wo er vermutlich falsch liegt. Fällt eine Quote stark, warnt er: dann weiß der Markt meist mehr.</p></div>', unsafe_allow_html=True)
+    try:
+        fx = live_fixtures()
+    except Exception as e:
+        st.error(f"Live-Spiele konnten nicht geladen werden: {e}")
+        return
+    alle = st.toggle("Alle Ligen (mehr Abfragen)", value=False, key="bm_alle")
+    fenster = st.radio("Zeitfenster", ["Minute 55–80 (deine Regel)", "Minute 20–41 (1. HZ)", "Alle Minuten"], key="bm_fenster", horizontal=False)
+    lo, hi = (MIN_FROM, MIN_TO) if fenster.startswith("Minute 55") else (20, 41) if fenster.startswith("Minute 20") else (0, 130)
+    cand = [f for f in fx if (alle or f["league"].get("id") in TOP_LIGEN) and lo <= int(f["fixture"]["status"].get("elapsed") or 0) <= hi
+            and f["fixture"]["status"].get("short") not in ("HT", "BT", "P")][:15]
+    st.markdown(f'<p class="wr-small"><b>{len(cand)} Spiele</b> · kostet ca. {2 * len(cand)} Abfragen · übrig: {H(st.session_state.get("af_left", "?"))} · '
+                'Zweimal im Abstand von ein paar Minuten prüfen → dann sieht die App auch die Quotenbewegung.</p>', unsafe_allow_html=True)
+    if st.button(f"🏦 {len(cand)} Spiele mit Buchmacher-Blick prüfen", type="primary", use_container_width=True, key="bm_btn", disabled=not cand):
+        games, err = [], 0
+        bar = st.progress(0.0, text="Denke wie ein Buchmacher …")
+        for k, f in enumerate(cand, 1):
+            try:
+                g = bm_scan_game(f)
+                if g:
+                    games.append(g)
+            except Exception:
+                err += 1
+            bar.progress(k / len(cand), text=f"Prüfe {k}/{len(cand)} …")
+        bar.empty()
+        try:
+            from zoneinfo import ZoneInfo
+            ts = datetime.now(ZoneInfo("Europe/Berlin")).strftime("%H:%M")
+        except Exception:
+            ts = ""
+        st.session_state["bm_res"] = {"games": games, "err": err, "time": ts}
+    res = st.session_state.get("bm_res")
+    if not res:
+        return
+    games = res["games"]
+    allt = [t for g in games for t in g["tips"]]
+    best = {}
+    for t in sorted([t for t in allt if t["bm_lvl"] != "no"], key=lambda t: ({"go": 0, "small": 1}[t["bm_lvl"]], -t["bm_score"])):
+        if len(best.setdefault(t["game"], [])) < 2:
+            best[t["game"]].append(t)
+    top = sorted([t for ts in best.values() for t in ts], key=lambda t: ({"go": 0, "small": 1}[t["bm_lvl"]], -t["bm_score"]))
+    warn = [t for t in allt if any("Profi-Geld" in x or "weiß hier evtl. mehr" in x for x in t["bm_cons"])]
+    st.markdown(f'<div class="wr-h2">🏦 Vorteile gegen den Buchmacher: {sum(1 for t in top if t["bm_lvl"] == "go")} grün · {sum(1 for t in top if t["bm_lvl"] == "small")} gelb</div>'
+                f'<p class="wr-small">Prüfung von {H(res["time"])} Uhr · {len(games)} Spiele mit Statistik · {sum(1 for g in games if g["has_odds"])} mit Live-Quoten'
+                + (f' · {res["err"]} Fehler' if res["err"] else "") + '</p>'
+                + ("".join(bm_card(t, k, bank) for k, t in enumerate(top[:10], 1)) if top else
+                   '<div class="wr-status bad">Gerade liegt der Buchmacher überall ungefähr richtig. Kein Vorteil = nicht wetten. In ein paar Minuten noch mal prüfen.</div>'),
+                unsafe_allow_html=True)
+    # Spiel für Spiel: Buchmacher-Sicht vs. Statistik
+    rows = ""
+    for g in games:
+        m = g["m"]
+        p1 = 1 - m["p0"]
+        o = g["over"]
+        if o:
+            diff = (p1 - o["p_market"]) * 100
+            txt = ("unterschätzt Tore" if diff >= 5 else "überschätzt Tore" if diff <= -5 else "liegt bei Toren ungefähr richtig")
+            line = f'Noch ein Tor: Buchmacher {de(o["p_market"] * 100, 0)} % · Statistik {de(p1 * 100, 0)} % → Buchmacher <b>{txt}</b>'
+        else:
+            line = f'Noch ein Tor laut Statistik: {de(p1 * 100, 0)} % (keine passende Quote)'
+        ev = g["ev"]
+        evt = f' · letztes {"Tor" if ev["type"] == "Goal" else "Rot"}: Min. {ev["min"]}' if ev else ""
+        rows += f'<p style="margin:8px 0"><b>{H(g["game"])}</b>{H(evt)}<br><span class="wr-small">{line}</span></p>'
+    if rows:
+        with st.expander(f"Spiel für Spiel: Buchmacher vs. Statistik ({len(games)})"):
+            st.markdown(rows, unsafe_allow_html=True)
+    if warn:
+        with st.expander(f"⚠️ {len(warn)}× hier weiß der Markt vermutlich mehr – Finger weg"):
+            st.markdown("".join(bm_card(dict(t, bm_lvl="no"), 0, bank) for t in warn[:10]), unsafe_allow_html=True)
+    st.markdown('<p class="wr-small">Wichtig: Gewinnst du dauerhaft, begrenzen Buchmacher oft deine Einsätze – Konten bei 2–3 Anbietern helfen. '
+                'Quote vor dem Setzen in deiner App prüfen. Wetten ab 18.</p>', unsafe_allow_html=True)
 
 
 ui()
