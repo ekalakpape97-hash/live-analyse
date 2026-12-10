@@ -802,7 +802,9 @@ def ui():
 
     quick_check(bank)
 
-    tab_live, tab_chat, tab_val, tab_scan, tab_ng, tab_pre = st.tabs(["🔴 Live", "💬 Fragen", "💎 Value", "🎯 Scanner", "🧊 Kein Tor", "📅 Heute"])
+    tab_ov, tab_live, tab_chat, tab_val, tab_scan, tab_ng, tab_pre = st.tabs(["🏠 Übersicht", "🔴 Live", "💬 Fragen", "💎 Value", "🎯 Scanner", "🧊 Kein Tor", "📅 Heute"])
+    with tab_ov:
+        overview_tab(bank)
     with tab_live:
         live_tab(bank)
     with tab_chat:
@@ -2084,6 +2086,111 @@ def chat_tab(bank):
         chats[fid] = []
         st.rerun()
     st.markdown('<p class="wr-small">Die KI kennt nur die Live-Daten dieses Spiels – keine News oder Aufstellungen. Quote vor dem Setzen prüfen. Wetten ab 18.</p>', unsafe_allow_html=True)
+
+
+# ---------------- 🏠 Übersicht: läuft beim Öffnen automatisch ----------------
+def ov_card(r):
+    f, S = r["f"], r["S"]
+    home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
+    minute = r["minute"]
+    head = (f'<div class="wr-game" style="font-size:1.25rem"><span class="h">{H(home)}</span> {r["gh"]}:{r["ga"]} <span class="a">{H(away)}</span></div>'
+            f'<div class="wr-meta">{minute}\' · {H(f["league"]["name"])}</div>')
+    if not r["has_stats"]:
+        return f'<div class="wr-card">{head}<p class="wr-small">Keine Live-Statistik für dieses Spiel.</p></div>'
+    m = r["m"]
+    lam = m["lam"] or 1
+    sh = m["lh"] / lam if m["lam"] else 0.5          # Anteil Heim, wenn ein Tor fällt
+    p1, nh, na = r["p1"], r["nh"], r["na"]
+    fav = home if sh >= 0.5 else away
+    favp = max(sh, 1 - sh)
+    if favp >= 0.65:
+        besser = f'<b style="color:var({"--h" if sh >= 0.5 else "--a"})">{H(fav)}</b> ist klar besser ({de(favp * 100, 0)} %)'
+    elif favp >= 0.57:
+        besser = f'<b style="color:var({"--h" if sh >= 0.5 else "--a"})">{H(fav)}</b> ist etwas besser ({de(favp * 100, 0)} %)'
+    else:
+        besser = "Beide etwa gleich stark"
+    if p1 >= 0.65:
+        tor = f"Tor fällt sehr wahrscheinlich ({de(p1 * 100, 0)} %)"
+        icon = "🔥"
+    elif p1 >= 0.5:
+        tor = f"Tor eher ja ({de(p1 * 100, 0)} %)"
+        icon = "⚽"
+    elif p1 >= 0.35:
+        tor = f"Tor eher nicht ({de(p1 * 100, 0)} %)"
+        icon = "🧊"
+    else:
+        tor = f"wahrscheinlich kein Tor mehr ({de(p1 * 100, 0)} %)"
+        icon = "🧊"
+    fuer = (f'nächstes Tor eher <b>{H(home if nh >= na else away)}</b> ({de(max(nh, na) * 100, 0)} % · Gegner {de(min(nh, na) * 100, 0)} %)'
+            if p1 >= 0.35 else "")
+    fenster = MIN_FROM <= minute <= MIN_TO
+    tag = '<span class="wr-amp go" style="margin-left:6px">Wettfenster</span>' if fenster else ""
+    sot = lambda side: int(S[side].get("Shots on Goal") or 0)
+    xg_h, xg_a = S["home"].get("expected_goals"), S["away"].get("expected_goals")
+    xg = f'xG {de(xg_h)}:{de(xg_a)} · ' if xg_h is not None and xg_a is not None else ""
+    mo = " · Druck letzte Min. drin" if m.get("mo") else ""
+    return (f'<div class="wr-card">{head}'
+            f'<div style="margin:8px 0 4px">{icon} {tor}{tag}</div>'
+            f'<div>💪 {besser}</div>'
+            + (f'<div>🎯 {fuer}</div>' if fuer else "")
+            + f'<div class="wr-bar" style="margin-top:8px"><i style="width:{nh * 100:.1f}%;background:var(--h)"></i><i style="width:{r["p0"] * 100:.1f}%;background:var(--line)"></i><i style="width:{na * 100:.1f}%;background:var(--a)"></i></div>'
+            f'<div class="wr-small">{H(xg)}Torschüsse {sot("home")}:{sot("away")} · Tempo {de(m["tempo"])}×{H(mo)}</div></div>')
+
+
+def overview_body():
+    try:
+        fx = live_fixtures()
+    except Exception as e:
+        st.error(f"Live-Spiele konnten nicht geladen werden: {e}")
+        return
+    alle = st.session_state.get("ov_alle", False)
+    fx = [f for f in fx if f["fixture"]["status"].get("short") not in ("BT", "P")]
+    sel = fx if alle else [f for f in fx if f["league"].get("id") in TOP_LIGEN]
+    sel = sorted(sel, key=lambda f: (f["league"].get("id") not in TOP_LIGEN, -(f["fixture"]["status"].get("elapsed") or 0)))[:20]
+    try:
+        from zoneinfo import ZoneInfo
+        now = datetime.now(ZoneInfo("Europe/Berlin")).strftime("%H:%M")
+    except Exception:
+        now = ""
+    if not sel:
+        st.markdown(f'<div class="wr-card"><b>Gerade keine Live-Spiele in den Top-Ligen</b> ({len(fx)} Spiele weltweit live).'
+                    '<p class="wr-small">Schalter „Alle Ligen“ einschalten oder unten die nächsten Spiele ansehen.</p></div>', unsafe_allow_html=True)
+        try:
+            day = [f for f in fixtures_by_date(berlin_today(0)) if f["fixture"]["status"].get("short") in ("NS", "TBD") and f["league"]["id"] in TOP_LIGEN]
+        except Exception:
+            day = []
+        if day:
+            day.sort(key=lambda f: f["fixture"]["date"])
+            st.markdown('<div class="wr-h2">Heute noch</div><div class="wr-card">' + "".join(
+                f'<p style="margin:4px 0"><b>{H(f["fixture"]["date"][11:16])}</b> {H(f["teams"]["home"]["name"])} – {H(f["teams"]["away"]["name"])} '
+                f'<span class="wr-small">· {H(f["league"]["name"])}</span></p>' for f in day[:15]) + '<p class="wr-small">Vorab-Analyse: Reiter 📅 Heute.</p></div>',
+                unsafe_allow_html=True)
+        return
+    rows = []
+    for f in sel:
+        try:
+            rows.append(scan_one(f))
+        except Exception:
+            pass
+    win = [r for r in rows if r["has_stats"] and MIN_FROM <= r["minute"] <= MIN_TO]
+    st.markdown(f'<p class="wr-small">Stand {H(now)} Uhr · {len(rows)} Spiele live · {len(win)} im Wettfenster (Minute 55–80) · '
+                f'API übrig: {H(st.session_state.get("af_left", "?"))}</p>', unsafe_allow_html=True)
+    rows.sort(key=lambda r: (not (MIN_FROM <= r["minute"] <= MIN_TO), not r["has_stats"], -r["minute"]))
+    st.markdown("".join(ov_card(r) for r in rows), unsafe_allow_html=True)
+    st.markdown('<p class="wr-small">Für Tipps mit Quote und Einsatz: oben ⚡ Schnell-Check mit dem Teamnamen. Statistik ist keine Garantie. Wetten ab 18.</p>', unsafe_allow_html=True)
+
+
+def overview_tab(bank):
+    c1, c2 = st.columns(2)
+    with c1:
+        st.toggle("Alle Ligen", value=False, key="ov_alle")
+    with c2:
+        auto = st.toggle("Auto alle 2 Min.", value=True, key="ov_auto")
+    frag = getattr(st, "fragment", None)
+    if auto and frag:
+        frag(run_every=120)(overview_body)()
+    else:
+        overview_body()
 
 
 ui()
