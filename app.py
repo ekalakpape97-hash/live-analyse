@@ -2125,13 +2125,30 @@ def ov_card(r):
             if p1 >= 0.35 else "")
     fenster = MIN_FROM <= minute <= MIN_TO
     tag = '<span class="wr-amp go" style="margin-left:6px">Wettfenster</span>' if fenster else ""
+    hz = ""
+    mh = r.get("mh")
+    if mh:
+        ph = 1 - mh["p0"]
+        hicon, htxt = (("🔥", "Tor vor der Pause sehr wahrscheinlich") if ph >= 0.6 else ("⚽", "Tor vor der Pause eher ja") if ph >= 0.45
+                       else ("🧊", "Tor vor der Pause eher nicht") if ph >= 0.25 else ("🧊", "vor der Pause wohl kein Tor mehr"))
+        lamh = mh["lam"] or 1
+        hh, ha_ = mh["lh"] / lamh * ph, mh["la"] / lamh * ph
+        wer = f' · eher <b>{H(home if hh >= ha_ else away)}</b> ({de(max(hh, ha_) * 100, 0)} %)' if ph >= 0.25 else ""
+        htag = ('<span class="wr-amp go" style="margin-left:6px">HZ-Fenster</span>' if 20 <= minute <= 41 else
+                '<span class="wr-amp no" style="margin-left:6px">zu spät</span>' if minute >= 42 else
+                '<span class="wr-amp small" style="margin-left:6px">ab Min. 20</span>')
+        hz = (f'<div style="margin:6px 0 2px;padding:6px 8px;border-radius:8px;background:rgba(180,80,26,.08)">⏱️ <b>1. Halbzeit:</b> {hicon} {htxt} '
+              f'({de(ph * 100, 0)} %){wer}{htag}</div>')
+    elif minute <= 47 and f["fixture"]["status"].get("short") == "HT":
+        hz = '<div class="wr-small">⏱️ Halbzeitpause</div>'
     sot = lambda side: int(S[side].get("Shots on Goal") or 0)
     xg_h, xg_a = S["home"].get("expected_goals"), S["away"].get("expected_goals")
     xg = f'xG {de(xg_h)}:{de(xg_a)} · ' if xg_h is not None and xg_a is not None else ""
     mo = " · Druck letzte Min. drin" if m.get("mo") else ""
     return (f'<div class="wr-card">{head}'
-            f'<div style="margin:8px 0 4px">{icon} {tor}{tag}</div>'
-            f'<div>💪 {besser}</div>'
+            + hz
+            + f'<div style="margin:8px 0 4px">{icon} {"<b>Bis Spielende:</b> " if mh else ""}{tor}{tag}</div>'
+            + f'<div>💪 {besser}</div>'
             + (f'<div>🎯 {fuer}</div>' if fuer else "")
             + f'<div class="wr-bar" style="margin-top:8px"><i style="width:{nh * 100:.1f}%;background:var(--h)"></i><i style="width:{r["p0"] * 100:.1f}%;background:var(--line)"></i><i style="width:{na * 100:.1f}%;background:var(--a)"></i></div>'
             f'<div class="wr-small">{H(xg)}Torschüsse {sot("home")}:{sot("away")} · Tempo {de(m["tempo"])}×{H(mo)}</div></div>')
