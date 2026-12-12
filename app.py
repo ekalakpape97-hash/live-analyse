@@ -2193,7 +2193,10 @@ def overview_body():
     st.markdown(f'<p class="wr-small">Stand {H(now)} Uhr · {len(rows)} Spiele live · {len(win)} im Wettfenster (Minute 55–80) · '
                 f'API übrig: {H(st.session_state.get("af_left", "?"))}</p>', unsafe_allow_html=True)
     rows.sort(key=lambda r: (not (MIN_FROM <= r["minute"] <= MIN_TO), not r["has_stats"], -r["minute"]))
-    st.markdown("".join(ov_card(r) for r in rows), unsafe_allow_html=True)
+    for r in rows:
+        st.markdown(ov_card(r), unsafe_allow_html=True)
+        if st.toggle("📜 Letzte 5 Spiele & Direktvergleich", key=f"ov_h_{r['fid']}"):
+            history_block(r["f"])
     st.markdown('<p class="wr-small">Für Tipps mit Quote und Einsatz: oben ⚡ Schnell-Check mit dem Teamnamen. Statistik ist keine Garantie. Wetten ab 18.</p>', unsafe_allow_html=True)
 
 
@@ -2420,6 +2423,83 @@ def bm_body(bank, run):
             st.markdown("".join(bm_card(dict(t, bm_lvl="no"), 0, bank) for t in warn[:10]), unsafe_allow_html=True)
     st.markdown('<p class="wr-small">Wichtig: Gewinnst du dauerhaft, begrenzen Buchmacher oft deine Einsätze – Konten bei 2–3 Anbietern helfen. '
                 'Quote vor dem Setzen in deiner App prüfen. Wetten ab 18.</p>', unsafe_allow_html=True)
+
+
+# ---------------- Letzte 5 Spiele & Direktvergleich ----------------
+@st.cache_data(ttl=21600, show_spinner=False)
+def team_last(team_id, n=5):
+    r = af_get("/fixtures", team=team_id, last=n, timezone="Europe/Berlin")
+    return sorted(r, key=lambda f: f["fixture"]["date"], reverse=True)
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def head2head(a, b, n=5):
+    r = af_get("/fixtures/headtohead", h2h=f"{a}-{b}", last=n, timezone="Europe/Berlin")
+    return sorted(r, key=lambda f: f["fixture"]["date"], reverse=True)
+
+
+def team_form_html(team_id, name, cls, games):
+    if not games:
+        return f'<p><b style="color:var({cls})">{H(name)}</b>: keine Daten</p>'
+    rows, res, gf_all, ga_all, o25, btts, cs = "", "", 0, 0, 0, 0, 0
+    for g in games:
+        home = g["teams"]["home"]["id"] == team_id
+        gf, ga = (g["goals"]["home"], g["goals"]["away"]) if home else (g["goals"]["away"], g["goals"]["home"])
+        gf, ga = gf or 0, ga or 0
+        opp = g["teams"]["away"]["name"] if home else g["teams"]["home"]["name"]
+        r = "S" if gf > ga else "U" if gf == ga else "N"
+        col = {"S": "var(--good)", "U": "var(--mid)", "N": "var(--bad)"}[r]
+        ht = (g.get("score") or {}).get("halftime") or {}
+        hts = f' <span class="wr-small">(HZ {ht.get("home")}:{ht.get("away")})</span>' if ht.get("home") is not None else ""
+        rows += (f'<div style="display:flex;gap:8px;align-items:center;margin:3px 0"><span class="wr-fm" style="background:{col}">{r}</span>'
+                 f'<span class="wr-small" style="min-width:42px">{H(g["fixture"]["date"][8:10])}.{H(g["fixture"]["date"][5:7])}.</span>'
+                 f'<span>{"🏠" if home else "✈️"} {H(opp)} <b>{gf}:{ga}</b>{hts}</span></div>')
+        res += r
+        gf_all, ga_all = gf_all + gf, ga_all + ga
+        o25 += (gf + ga) > 2
+        btts += gf > 0 and ga > 0
+        cs += ga == 0
+    n = len(games)
+    pts = res.count("S") * 3 + res.count("U")
+    return (f'<div style="margin:8px 0 12px"><b style="color:var({cls})">{H(name)}</b> '
+            f'<span class="wr-small">{res.count("S")} S · {res.count("U")} U · {res.count("N")} N · {pts} Punkte</span>{rows}'
+            f'<div class="wr-small">Tore {gf_all}:{ga_all} (Ø {de(gf_all / n, 1)} : {de(ga_all / n, 1)}) · Über 2,5 in {o25}/{n} · '
+            f'beide trafen {btts}/{n} · zu Null {cs}/{n}</div></div>')
+
+
+def history_block(f):
+    hid, aid = f["teams"]["home"]["id"], f["teams"]["away"]["id"]
+    home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
+    with st.spinner("Hole die letzten Spiele …"):
+        try:
+            lh = [g for g in team_last(hid) if g["fixture"]["id"] != f["fixture"]["id"]][:5]
+            la = [g for g in team_last(aid) if g["fixture"]["id"] != f["fixture"]["id"]][:5]
+        except Exception as e:
+            st.error(f"Fehler beim Laden: {e}")
+            return
+        try:
+            hh = [g for g in head2head(hid, aid) if g["fixture"]["id"] != f["fixture"]["id"]][:5]
+        except Exception:
+            hh = []
+    h2h = ""
+    if hh:
+        li = ""
+        tore = []
+        for g in hh:
+            gh_, ga_ = g["goals"]["home"] or 0, g["goals"]["away"] or 0
+            tore.append(gh_ + ga_)
+            li += (f'<div style="margin:3px 0"><span class="wr-small">{H(g["fixture"]["date"][:4])}</span> '
+                   f'{H(g["teams"]["home"]["name"])} <b>{gh_}:{ga_}</b> {H(g["teams"]["away"]["name"])}</div>')
+        wins_h = sum(1 for g in hh if (g["goals"]["home"] or 0) != (g["goals"]["away"] or 0) and
+                     ((g["teams"]["home"]["id"] == hid) == ((g["goals"]["home"] or 0) > (g["goals"]["away"] or 0))))
+        draws = sum(1 for g in hh if (g["goals"]["home"] or 0) == (g["goals"]["away"] or 0))
+        h2h = (f'<div class="wr-h2" style="font-size:1.1rem;margin-top:6px">Direktvergleich</div>{li}'
+               f'<div class="wr-small">{H(home)} {wins_h} Siege · {draws} Remis · {H(away)} {len(hh) - wins_h - draws} Siege · '
+               f'Ø {de(sum(tore) / len(tore), 1)} Tore · Über 2,5 in {sum(1 for t in tore if t > 2)}/{len(tore)}</div>')
+    st.markdown('<div class="wr-card" style="margin-top:-6px">'
+                + team_form_html(hid, home, "--h", lh) + team_form_html(aid, away, "--a", la) + h2h
+                + '<p class="wr-small" style="margin:8px 0 0">S = Sieg · U = Unentschieden · N = Niederlage · 🏠 Heim · ✈️ Auswärts. Kostet einmalig 3 Abfragen, dann 6 Std. gespeichert.</p></div>',
+                unsafe_allow_html=True)
 
 
 ui()
