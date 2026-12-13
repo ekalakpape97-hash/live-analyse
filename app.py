@@ -2121,7 +2121,8 @@ def ov_card(r):
     else:
         tor = f"wahrscheinlich kein Tor mehr ({de(p1 * 100, 0)} %)"
         icon = "🧊"
-    fuer = (f'nächstes Tor eher <b>{H(home if nh >= na else away)}</b> ({de(max(nh, na) * 100, 0)} % · Gegner {de(min(nh, na) * 100, 0)} %)'
+    fuer = (f'nächstes Tor eher <b>{H(home if nh >= na else away)}</b> ({de(max(nh, na) * 100, 0)} % · Gegner {de(min(nh, na) * 100, 0)} %'
+            f' · faire Quote {de(1 / max(nh, na)) if max(nh, na) > 0.01 else "–"})'
             if p1 >= 0.35 else "")
     fenster = MIN_FROM <= minute <= MIN_TO
     tag = '<span class="wr-amp go" style="margin-left:6px">Wettfenster</span>' if fenster else ""
@@ -2190,9 +2191,26 @@ def overview_body():
         except Exception:
             pass
     win = [r for r in rows if r["has_stats"] and MIN_FROM <= r["minute"] <= MIN_TO]
+    flt = st.session_state.get("ov_filter", "Alle Spiele")
+    n_all = len(rows)
+    if flt.startswith("🎯"):
+        thr = st.session_state.get("ov_min", 45) / 100
+        rows = [r for r in rows if r["has_stats"] and r["best"] >= thr and r["dom"] >= 0.6]
+        rows.sort(key=lambda r: -r["best"])
+    elif flt.startswith("🔥"):
+        rows = [r for r in rows if r["has_stats"] and r["p1"] >= 0.65]
+        rows.sort(key=lambda r: -r["p1"])
+    elif flt.startswith("🧊"):
+        rows = [r for r in rows if r["has_stats"] and r["p1"] < 0.4]
+        rows.sort(key=lambda r: r["p1"])
     st.markdown(f'<p class="wr-small">Stand {H(now)} Uhr · {len(rows)} Spiele live · {len(win)} im Wettfenster (Minute 55–80) · '
                 f'API übrig: {H(st.session_state.get("af_left", "?"))}</p>', unsafe_allow_html=True)
-    rows.sort(key=lambda r: (not (MIN_FROM <= r["minute"] <= MIN_TO), not r["has_stats"], -r["minute"]))
+    if flt == "Alle Spiele":
+        rows.sort(key=lambda r: (not (MIN_FROM <= r["minute"] <= MIN_TO), not r["has_stats"], -r["minute"]))
+    else:
+        st.markdown(f'<p class="wr-small"><b>Filter:</b> {len(rows)} von {n_all} Spielen passen' + (" – stärkstes zuerst" if rows else "") + '</p>', unsafe_allow_html=True)
+        if not rows:
+            st.markdown('<div class="wr-status bad">Gerade passt kein Spiel zum Filter. Die Übersicht prüft automatisch weiter.</div>', unsafe_allow_html=True)
     for r in rows:
         st.markdown(ov_card(r), unsafe_allow_html=True)
         if st.toggle("📜 Letzte 5 Spiele & Direktvergleich", key=f"ov_h_{r['fid']}"):
@@ -2206,6 +2224,10 @@ def overview_tab(bank):
         st.toggle("Alle Ligen", value=False, key="ov_alle")
     with c2:
         auto = st.toggle("Auto alle 2 Min.", value=True, key="ov_auto")
+    st.selectbox("Filter", ["Alle Spiele", "🎯 Wer schießt eher das nächste Tor? (klarer Favorit)", "🔥 Tor fällt wahrscheinlich", "🧊 Eher kein Tor mehr"],
+                 key="ov_filter")
+    if st.session_state.get("ov_filter", "").startswith("🎯"):
+        st.slider("Mindest-Chance aufs nächste Tor für ein Team", 35, 70, 45, step=5, format="%d %%", key="ov_min")
     frag = getattr(st, "fragment", None)
     if auto and frag:
         frag(run_every=120)(overview_body)()
