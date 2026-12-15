@@ -22,7 +22,7 @@ import math
 import os
 import re
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 import requests
 import streamlit as st
@@ -800,6 +800,10 @@ def ui():
             '<p class="wr-small">Quote 1,40–1,75 · Marge ≤ 7 % (über 9 % rot) · Minute 55–80 · Value ≥ 5 % · max. 3 Wetten/Tag · Stopp nach 3 Verlusten · keine Kombis</p>'
             f'<p class="wr-small">API-Football übrig heute: {left}{odds_left}</p>', unsafe_allow_html=True)
     bank = st.session_state.get("bank", 100.0)
+
+    if st.session_state.get("detail_fid"):
+        detail_page(bank)
+        return
 
     quick_check(bank)
 
@@ -2214,11 +2218,9 @@ def overview_body():
             st.markdown('<div class="wr-status bad">Gerade passt kein Spiel zum Filter. Die Übersicht prüft automatisch weiter.</div>', unsafe_allow_html=True)
     for r in rows:
         st.markdown(ov_card(r), unsafe_allow_html=True)
-        if st.toggle("📜 Letzte 5 Spiele & Direktvergleich", key=f"ov_h_{r['fid']}"):
-            history_block(r["f"])
-        if st.toggle("📈 Quoten: vor dem Spiel vs. jetzt live", key=f"ov_q_{r['fid']}"):
-            pre_vs_live_block(r)
-            odds_history_block(r["f"])
+        if st.button("📊 Spiel öffnen: Quoten, Verlauf & Form ›", key=f"ov_open_{r['fid']}", use_container_width=True):
+            st.session_state["detail_fid"] = r["fid"]
+            st.rerun()
     st.markdown('<p class="wr-small">Für Tipps mit Quote und Einsatz: oben ⚡ Schnell-Check mit dem Teamnamen. Statistik ist keine Garantie. Wetten ab 18.</p>', unsafe_allow_html=True)
 
 
@@ -2716,6 +2718,145 @@ def pre_vs_live_block(r):
                 + "".join(f'<p style="margin:6px 0">{H(t)}</p>' for t in tips)
                 + f'<p class="wr-small" style="margin:6px 0 0">Vorab = letzter Stand vor Anpfiff ({H(src) or "keine Daten"}) · Value = Statistik-Chance × Live-Quote − 1 · '
                   'Eine stark gestiegene Quote ist nur dann gut, wenn die Statistik sie auch hergibt.</p></div>', unsafe_allow_html=True)
+
+
+# ---------------- 📊 Spiel-Seite: Quoten vor dem Spiel vs. live + Verlauf übers ganze Spiel ----------------
+@st.cache_resource
+def live_hist_store():
+    return {}
+
+
+def add_live_snapshot(r, lv, pre):
+    """Merkt sich bei jedem Aktualisieren Live-Quoten und Statistik-Chancen (solange die App offen ist)."""
+    fid, m = r["fid"], r["m"]
+    pm = {"1": m["o"]["pH"], "X": m["o"]["pD"], "2": m["o"]["pA"],
+          "O2.5": p_model(m, "Over/Under", "Over", "2.5"), "U2.5": p_model(m, "Over/Under", "Under", "2.5"),
+          "NG1": r["nh"], "NG0": r["p0"], "NG2": r["na"]}
+    try:
+        from zoneinfo import ZoneInfo
+        now = datetime.now(ZoneInfo("Europe/Berlin"))
+    except Exception:
+        now = datetime.now(timezone.utc)
+    hist = live_hist_store().setdefault(fid, [])
+    if pre and not any(h["phase"] == "pre" for h in hist):
+        ko = r["f"]["fixture"].get("date")
+        t0 = datetime.fromisoformat(ko) - timedelta(minutes=5) if ko else now - timedelta(minutes=r["minute"] + 20)
+        hist.insert(0, {"t": t0.isoformat(timespec="seconds"), "phase": "pre", "min": 0, "q": dict(pre), "p": {}})
+    if not hist or hist[-1].get("min") != r["minute"] or hist[-1]["q"] != lv:
+        hist.append({"t": now.isoformat(timespec="seconds"), "phase": "live", "min": r["minute"], "q": dict(lv),
+                     "p": {k: v for k, v in pm.items() if v is not None}, "score": f'{r["gh"]}:{r["ga"]}'})
+        del hist[:-300]
+
+
+def merged_history(fid):
+    pts = []
+    rec = load_odds_history(fid)
+    if rec and rec.get("points"):
+        pts += [dict(p, src_kind="rec") for p in rec["points"]]
+    pts += [dict(p, src_kind="app") for p in live_hist_store().get(fid, [])]
+    pts.sort(key=lambda p: p["t"])
+    out = []
+    for p in pts:   # doppelte Zeitpunkte (Rekorder + App) zusammenlegen
+        if out and abs((datetime.fromisoformat(p["t"]) - datetime.fromisoformat(out[-1]["t"])).total_seconds()) < 90:
+            out[-1] = {**out[-1], "q": {**out[-1]["q"], **p["q"]}, "p": {**out[-1].get("p", {}), **p.get("p", {})}}
+            continue
+        out.append(p)
+    return out
+
+
+def detail_body(bank):
+    fid = st.session_state.get("detail_fid")
+    try:
+        fx = live_fixtures()
+    except Exception as e:
+        st.error(f"Live-Spiele konnten nicht geladen werden: {e}")
+        return
+    f = next((x for x in fx if x["fixture"]["id"] == fid), None)
+    if not f:
+        st.markdown('<div class="wr-card"><b>Das Spiel läuft nicht mehr live</b> (abgepfiffen oder unterbrochen).</div>', unsafe_allow_html=True)
+        pts = merged_history(fid)
+        if pts:
+            history_charts(pts, "Spiel", "Heim", "Auswärts", fid)
+        return
+    r = scan_one(f)
+    home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
+    st.markdown(ov_card(r), unsafe_allow_html=True)
+
+    # 1) Vorab vs. live
+    st.markdown('<div class="wr-h2">💶 Quoten: vor dem Spiel vs. jetzt</div>', unsafe_allow_html=True)
+    pre_vs_live_block(r)
+    try:
+        pre, _ = pick_pre(prematch_odds(fid))
+    except Exception:
+        pre = {}
+    try:
+        lv = pick_live_main(live_odds(fid), r["gh"] + r["ga"])
+    except Exception:
+        lv = {}
+    if r["has_stats"]:
+        add_live_snapshot(r, lv, pre)
+
+    # 2) Form
+    if st.toggle("📜 Letzte 5 Spiele & Direktvergleich", key=f"dt_h_{fid}"):
+        history_block(f)
+
+    # 3) Verlauf übers ganze Spiel (ganz unten)
+    st.markdown('<div class="wr-h2">📈 Verlauf übers ganze Spiel</div>', unsafe_allow_html=True)
+    pts = merged_history(fid)
+    history_charts(pts, f"{home} – {away}", home, away, fid)
+
+
+def history_charts(pts, title, home, away, fid):
+    if len(pts) < 2:
+        st.markdown('<p class="wr-small">Der Verlauf füllt sich, solange diese Seite offen ist (Aktualisierung alle 90 Sek.). '
+                    'Mit dem Quoten-Rekorder auf GitHub gibt es den kompletten Verlauf ab dem Vortag.</p>', unsafe_allow_html=True)
+        if not pts:
+            return
+    markt = st.radio("Markt", ["Nächstes Tor", "1 / X / 2", "Über/Unter 2,5"], horizontal=True, key=f"dt_m_{fid}")
+    keys = ["NG1", "NG0", "NG2"] if markt.startswith("Nächstes") else ["1", "X", "2"] if markt.startswith("1") else ["O2.5", "U2.5"]
+    names = dict(QLAB, NG1=f"Nächstes Tor {home}", NG2=f"Nächstes Tor {away}", **{"1": f"1 {home}", "2": f"2 {away}"})
+    try:
+        import pandas as pd
+        rows_q, rows_p = [], []
+        for p in pts:
+            t = pd.to_datetime(p["t"])
+            rq = {"Zeit": t, **{names[k]: p["q"][k] for k in keys if p["q"].get(k) is not None}}
+            if len(rq) > 1:
+                rows_q.append(rq)
+            rp = {"Zeit": t, **{names[k]: round(p["p"][k] * 100, 1) for k in keys if (p.get("p") or {}).get(k) is not None}}
+            if len(rp) > 1:
+                rows_p.append(rp)
+        if len(rows_q) >= 2:
+            st.markdown('<p class="wr-small"><b>Quote</b> (steigt = Buchmacher glaubt weniger daran)</p>', unsafe_allow_html=True)
+            st.line_chart(pd.DataFrame(rows_q).set_index("Zeit").sort_index(), height=230)
+        if len(rows_p) >= 2:
+            st.markdown('<p class="wr-small"><b>Chance laut Statistik in %</b> (zum Vergleich mit der Quote)</p>', unsafe_allow_html=True)
+            st.line_chart(pd.DataFrame(rows_p).set_index("Zeit").sort_index(), height=200)
+    except Exception as e:
+        st.markdown(f'<p class="wr-small">Diagramm nicht verfügbar: {H(str(e))}</p>', unsafe_allow_html=True)
+    first, last = pts[0], pts[-1]
+    li = ""
+    for k in keys:
+        a, b = first["q"].get(k), last["q"].get(k)
+        if a and b:
+            ch = (b / a - 1) * 100
+            li += f'<li>{H(names[k])}: {de(a)} → {de(b)} ({"+" if ch >= 0 else ""}{de(ch, 0)} %)</li>'
+    if li:
+        st.markdown(f'<div class="wr-card"><b>Erster Wert → jetzt</b><ul style="margin:6px 0 0;padding-left:18px">{li}</ul>'
+                    f'<p class="wr-small" style="margin:6px 0 0">{len(pts)} Messpunkte · Live-Punkte zeigen Spielminute und Stand im Rekorder/der App.</p></div>',
+                    unsafe_allow_html=True)
+
+
+def detail_page(bank):
+    if st.button("‹ Zurück zur Übersicht", key="dt_back"):
+        st.session_state["detail_fid"] = None
+        st.rerun()
+    auto = st.toggle("Auto alle 90 Sek.", value=True, key="dt_auto")
+    frag = getattr(st, "fragment", None)
+    if auto and frag:
+        frag(run_every=90)(detail_body)(bank)
+    else:
+        detail_body(bank)
 
 
 ui()
