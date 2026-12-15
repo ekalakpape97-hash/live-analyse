@@ -1,0 +1,59 @@
+name: Quoten-Rekorder
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: odds-recorder
+  cancel-in-progress: false
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Daten-Zweig vorbereiten
+        run: |
+          git config --global user.name "quoten-rekorder"
+          git config --global user.email "quoten-rekorder@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin data >/dev/null; then
+            git fetch origin data
+            git worktree add -B data datadir origin/data
+          else
+            git worktree add --orphan -b data datadir
+          fi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Quoten aufzeichnen
+        env:
+          APIFOOTBALL_KEY: ${{ secrets.APIFOOTBALL_KEY }}
+        run: |
+          pip install -q requests
+          python recorder.py datadir
+
+      - name: Speichern
+        run: |
+          cd datadir
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Keine neuen Quoten"
+            exit 0
+          fi
+          git commit -q -m "Quoten $(date -u +%Y-%m-%dT%H:%MZ)"
+          for i in 1 2 3; do
+            git push -q origin data && exit 0
+            git pull -q --rebase origin data || true
+          done
+          exit 1

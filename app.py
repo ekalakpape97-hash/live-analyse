@@ -45,6 +45,7 @@ CLAUDE_KEY = _clean(secret("ANTHROPIC_API_KEY"))
 GEMINI_KEY = _clean(secret("GEMINI_API_KEY"))
 CLAUDE_MODEL = _clean(secret("CLAUDE_MODEL")) or "claude-haiku-5-5"
 GEMINI_MODEL = _clean(secret("GEMINI_MODEL")) or "gemini-flash-latest"
+GITHUB_REPO = _clean(secret("GITHUB_REPO")) or "ekalakpape97-hash/live-analyse"
 
 # ---------------- Regeln ----------------
 Q_MIN, Q_MAX, Q_HIDE = 1.40, 1.75, 1.35
@@ -2215,6 +2216,8 @@ def overview_body():
         st.markdown(ov_card(r), unsafe_allow_html=True)
         if st.toggle("📜 Letzte 5 Spiele & Direktvergleich", key=f"ov_h_{r['fid']}"):
             history_block(r["f"])
+        if st.toggle("📈 Quotenverlauf (vor dem Spiel bis live)", key=f"ov_q_{r['fid']}"):
+            odds_history_block(r["f"])
     st.markdown('<p class="wr-small">Für Tipps mit Quote und Einsatz: oben ⚡ Schnell-Check mit dem Teamnamen. Statistik ist keine Garantie. Wetten ab 18.</p>', unsafe_allow_html=True)
 
 
@@ -2522,6 +2525,80 @@ def history_block(f):
                 + team_form_html(hid, home, "--h", lh) + team_form_html(aid, away, "--a", la) + h2h
                 + '<p class="wr-small" style="margin:8px 0 0">S = Sieg · U = Unentschieden · N = Niederlage · 🏠 Heim · ✈️ Auswärts. Kostet einmalig 3 Abfragen, dann 6 Std. gespeichert.</p></div>',
                 unsafe_allow_html=True)
+
+
+# ---------------- 📈 Quotenverlauf (vom Rekorder auf GitHub, Zweig "data") ----------------
+@st.cache_data(ttl=120, show_spinner=False)
+def load_odds_history(fid):
+    url = f"https://raw.githubusercontent.com/{GITHUB_REPO}/data/odds/{fid}.json"
+    try:
+        r = requests.get(url, timeout=15)
+    except requests.RequestException:
+        return None
+    if r.status_code != 200:
+        return None
+    try:
+        return r.json()
+    except ValueError:
+        return None
+
+
+QLAB = {"1": "1 (Heim)", "X": "X", "2": "2 (Auswärts)", "O2.5": "Über 2,5", "U2.5": "Unter 2,5"}
+
+
+def odds_history_block(f):
+    data = load_odds_history(f["fixture"]["id"])
+    home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
+    if not data or not data.get("points"):
+        st.markdown('<div class="wr-card" style="margin-top:-6px"><b>Noch kein Quotenverlauf für dieses Spiel.</b>'
+                    '<p class="wr-small">Der Quoten-Rekorder auf GitHub speichert alle 10 Minuten (vor dem Spiel stündlich, ab 2 Std. vor Anpfiff alle 10 Min., live alle 10 Min.). '
+                    'Spiele, die vor dem Einrichten schon liefen, haben nur einen Teil des Verlaufs.</p></div>', unsafe_allow_html=True)
+        return
+    pts = data["points"]
+    pre = [p for p in pts if p["phase"] == "pre"]
+    live = [p for p in pts if p["phase"] == "live"]
+    markt = st.radio("Markt", ["1 / X / 2", "Über/Unter 2,5"], horizontal=True, key=f"ovq_m_{f['fixture']['id']}")
+    keys = ["1", "X", "2"] if markt.startswith("1") else ["O2.5", "U2.5"]
+    try:
+        import pandas as pd
+        rows = []
+        for p in pts:
+            row = {"Zeit": pd.to_datetime(p["t"])}
+            for k in keys:
+                if p["q"].get(k) is not None:
+                    row[QLAB[k]] = p["q"][k]
+            rows.append(row)
+        df = pd.DataFrame(rows).set_index("Zeit").sort_index()
+        if len(df) >= 2:
+            st.line_chart(df, height=220)
+    except Exception:
+        pass
+    first = pre[0] if pre else pts[0]
+    kick = pre[-1] if pre else None
+    last = pts[-1]
+    lines, hints = "", []
+    for k in keys:
+        a, b, c = first["q"].get(k), (kick or {}).get("q", {}).get(k), last["q"].get(k)
+        if a is None or c is None:
+            continue
+        ch_pre = (b / a - 1) * 100 if (a and b) else None
+        lines += (f'<tr><td><b>{H(QLAB[k])}</b></td><td>{de(a)}</td><td>{de(b) if b else "–"}</td><td>{de(c)}</td>'
+                  f'<td>{(("▼ " if ch_pre < 0 else "▲ +") + de(ch_pre, 0) + " %") if ch_pre is not None and abs(ch_pre) >= 1 else "–"}</td></tr>')
+        who = {"1": home, "2": away, "X": "Unentschieden", "O2.5": "Über 2,5", "U2.5": "Unter 2,5"}[k]
+        if ch_pre is not None and ch_pre <= -7:
+            hints.append(f"🔻 {who}: vor dem Spiel von {de(a)} auf {de(b)} gefallen – da liegt vermutlich Profi-Geld drauf. Nicht dagegen wetten.")
+        elif ch_pre is not None and ch_pre >= 7:
+            hints.append(f"🔺 {who}: vor dem Spiel von {de(a)} auf {de(b)} gestiegen – der Markt glaubt weniger daran.")
+    if live:
+        l0 = live[0]
+        hints.append(f"Live seit Minute {l0.get('min') or '?'} aufgezeichnet · letzter Stand {H(str(last.get('score') or ''))} in Minute {last.get('min') or '?'}")
+    src = (pre[-1]["src"] if pre else "Live")
+    st.markdown('<div class="wr-card" style="margin-top:-6px">'
+                '<table style="width:100%;border-collapse:collapse;font-size:.95rem"><tr class="wr-small"><td>Wette</td><td>Eröffnung</td><td>Anpfiff</td><td>Jetzt</td><td>vor Anpfiff</td></tr>'
+                + lines + '</table>'
+                + "".join(f'<p style="margin:6px 0">{H(h)}</p>' for h in hints)
+                + f'<p class="wr-small" style="margin:6px 0 0">Vorab-Quelle: {H(src)} · {len(pre)} Vorab- und {len(live)} Live-Punkte · '
+                  'Eröffnung = erste gespeicherte Quote.</p></div>', unsafe_allow_html=True)
 
 
 ui()
