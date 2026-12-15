@@ -2544,7 +2544,9 @@ def load_odds_history(fid):
         return None
 
 
-QLAB = {"1": "1 (Heim)", "X": "X", "2": "2 (Auswärts)", "O2.5": "Über 2,5", "U2.5": "Unter 2,5"}
+QLAB = {"1": "1 (Heim)", "X": "X", "2": "2 (Auswärts)", "O2.5": "Über 2,5", "U2.5": "Unter 2,5",
+        "NG1": "Nächstes Tor Heim", "NG0": "Kein Tor mehr", "NG2": "Nächstes Tor Auswärts"}
+NG_RX = r"next goal|which team will score|team to score next|team to score first|first team to score"
 
 
 def odds_history_block(f):
@@ -2556,8 +2558,8 @@ def odds_history_block(f):
     pts = data["points"]
     pre = [p for p in pts if p["phase"] == "pre"]
     live = [p for p in pts if p["phase"] == "live"]
-    markt = st.radio("Markt", ["1 / X / 2", "Über/Unter 2,5"], horizontal=True, key=f"ovq_m_{f['fixture']['id']}")
-    keys = ["1", "X", "2"] if markt.startswith("1") else ["O2.5", "U2.5"]
+    markt = st.radio("Markt", ["1 / X / 2", "Über/Unter 2,5", "Nächstes Tor"], horizontal=True, key=f"ovq_m_{f['fixture']['id']}")
+    keys = ["1", "X", "2"] if markt.startswith("1") else ["O2.5", "U2.5"] if markt.startswith("Über") else ["NG1", "NG0", "NG2"]
     try:
         import pandas as pd
         rows = []
@@ -2583,7 +2585,8 @@ def odds_history_block(f):
         ch_pre = (b / a - 1) * 100 if (a and b) else None
         lines += (f'<tr><td><b>{H(QLAB[k])}</b></td><td>{de(a)}</td><td>{de(b) if b else "–"}</td><td>{de(c)}</td>'
                   f'<td>{(("▼ " if ch_pre < 0 else "▲ +") + de(ch_pre, 0) + " %") if ch_pre is not None and abs(ch_pre) >= 1 else "–"}</td></tr>')
-        who = {"1": home, "2": away, "X": "Unentschieden", "O2.5": "Über 2,5", "U2.5": "Unter 2,5"}[k]
+        who = {"1": home, "2": away, "X": "Unentschieden", "O2.5": "Über 2,5", "U2.5": "Unter 2,5",
+               "NG1": f"Nächstes Tor {home}", "NG0": "Kein Tor mehr", "NG2": f"Nächstes Tor {away}"}[k]
         if ch_pre is not None and ch_pre <= -7:
             hints.append(f"🔻 {who}: vor dem Spiel von {de(a)} auf {de(b)} gefallen – da liegt vermutlich Profi-Geld drauf. Nicht dagegen wetten.")
         elif ch_pre is not None and ch_pre >= 7:
@@ -2618,21 +2621,25 @@ def pick_pre(books):
                     key = {"home": "1", "draw": "X", "away": "2"}.get(val)
                 elif name == "goals over/under":
                     key = {"over 2.5": "O2.5", "under 2.5": "U2.5"}.get(val)
+                elif re.search(NG_RX, name) and "half" not in name:
+                    key = {"home": "NG1", "away": "NG2", "draw": "NG0", "no goal": "NG0", "none": "NG0"}.get(val)
                 if key:
                     per.setdefault(key, []).append(q)
                     if is_pin:
                         pin[key] = q
-    if len(pin) >= 3:
-        return pin, "Pinnacle"
+    if len([k for k in pin if k in ("1", "X", "2")]) >= 3:
+        rest = {k: statistics.median(v) for k, v in per.items() if k not in pin}
+        return {**rest, **pin}, "Pinnacle"
     if not per:
         return {}, ""
     return {k: statistics.median(v) for k, v in per.items()}, f"Schnitt von {max(len(v) for v in per.values())} Buchmachern"
 
 
-def pick_live_main(od):
+def pick_live_main(od, goals_now=0):
     out = {}
     if not od:
         return out
+    ng = {}
     for bet in od[0].get("odds", []):
         name = norm(bet.get("name", ""))
         for v in bet.get("values", []):
@@ -2647,6 +2654,13 @@ def pick_live_main(od):
                     out[k] = q
             elif re.search(r"^(over/under line|over/under|match goals)$", name) and fnum(v.get("handicap")) == 2.5 and val in ("over", "under"):
                 out["O2.5" if val == "over" else "U2.5"] = q
+            elif re.search(NG_RX, name) and "half" not in name:
+                k = {"home": "NG1", "1": "NG1", "away": "NG2", "2": "NG2", "no goal": "NG0", "none": "NG0", "neither": "NG0"}.get(val)
+                if k:
+                    ng.setdefault(fnum(v.get("handicap")), {})[k] = q
+    if ng:
+        line = goals_now + 1 if (goals_now + 1) in ng else next(iter(ng))
+        out.update(ng[line])
     return out
 
 
@@ -2660,17 +2674,23 @@ def pre_vs_live_block(r):
         except Exception:
             pre, src = {}, ""
         try:
-            lv = pick_live_main(live_odds(fid))
+            lv = pick_live_main(live_odds(fid), r["gh"] + r["ga"])
         except Exception:
             lv = {}
     if not pre and not lv:
         st.markdown('<div class="wr-status bad">Für dieses Spiel gibt es weder Vorab- noch Live-Quoten bei API-Football.</div>', unsafe_allow_html=True)
         return
     pm = {"1": p_model(m, "Match Winner", "Home", None), "X": p_model(m, "Match Winner", "Draw", None), "2": p_model(m, "Match Winner", "Away", None),
-          "O2.5": p_model(m, "Over/Under", "Over", "2.5"), "U2.5": p_model(m, "Over/Under", "Under", "2.5")}
-    who = {"1": home, "X": "Unentschieden", "2": away, "O2.5": "Über 2,5", "U2.5": "Unter 2,5"}
+          "O2.5": p_model(m, "Over/Under", "Over", "2.5"), "U2.5": p_model(m, "Over/Under", "Under", "2.5"),
+          "NG1": p_model(m, "Next Goal", "Home", None), "NG0": p_model(m, "Next Goal", "No Goal", None), "NG2": p_model(m, "Next Goal", "Away", None)}
+    who = {"1": home, "X": "Unentschieden", "2": away, "O2.5": "Über 2,5", "U2.5": "Unter 2,5",
+           "NG1": f"Nächstes Tor {home}", "NG0": "Kein Tor mehr", "NG2": f"Nächstes Tor {away}"}
+    labels = dict(QLAB, NG1=f"Nächstes Tor {home}", NG2=f"Nächstes Tor {away}")
     rows, tips = "", []
-    for k in ("1", "X", "2", "O2.5", "U2.5"):
+    for k in ("1", "X", "2", "O2.5", "U2.5", "NG1", "NG0", "NG2"):
+        if k == "NG1" and any(x in pre or x in lv for x in ("NG1", "NG0", "NG2")):
+            rows += '<tr><td colspan="6" class="wr-small" style="padding-top:8px"><b>Wer schießt das nächste Tor?</b>' + \
+                    (' (Vorab = „erstes Tor“ – nur bei 0:0 direkt vergleichbar)' if r["gh"] + r["ga"] else ' (Vorab = „erstes Tor“)') + '</td></tr>'
         a, b, p = pre.get(k), lv.get(k), pm.get(k)
         if a is None and b is None:
             continue
@@ -2679,7 +2699,10 @@ def pre_vs_live_block(r):
         if p is not None and (p > 0.995 or p < 0.005):
             val = None
         col = "var(--good)" if val is not None and val >= VALUE_MIN else "var(--bad)" if val is not None and val < 0 else "inherit"
-        rows += (f'<tr><td><b>{H(QLAB[k])}</b></td><td>{de(a) if a else "–"}</td><td>{de(b) if b else "–"}</td>'
+        if k.startswith("NG") and r["gh"] + r["ga"] > 0:
+            a = None   # "erstes Tor" vorab passt nicht mehr, wenn schon Tore gefallen sind
+            ch = None
+        rows += (f'<tr><td><b>{H(labels[k])}</b></td><td>{de(a) if a else "–"}</td><td>{de(b) if b else "–"}</td>'
                  f'<td>{(("▲ +" if ch > 0 else "▼ ") + de(ch, 0) + " %") if ch is not None and abs(ch) >= 1 else "–"}</td>'
                  f'<td>{de(p * 100, 0) + " %" if p is not None else "–"}</td>'
                  f'<td style="color:{col};font-weight:700">{("+" if val >= 0 else "") + de(val, 0) + " %" if val is not None else "–"}</td></tr>')

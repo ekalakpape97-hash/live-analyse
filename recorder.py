@@ -69,19 +69,23 @@ def pick_prematch(bookmakers):
                     key = {"home": "1", "draw": "X", "away": "2"}.get(val)
                 elif name == "goals over/under":
                     key = {"over 2.5": "O2.5", "under 2.5": "U2.5"}.get(val)
+                elif ("team to score first" in name or "first team to score" in name) and "half" not in name:
+                    key = {"home": "NG1", "away": "NG2", "draw": "NG0", "no goal": "NG0"}.get(val)
                 if key:
                     per.setdefault(key, []).append(q)
                     if is_pin:
                         pin[key] = q
-    if pin and len(pin) >= 3:
-        return pin, "Pinnacle"
+    if len([k for k in pin if k in ("1", "X", "2")]) >= 3:
+        rest = {k: round(statistics.median(v), 3) for k, v in per.items() if k not in pin}
+        return {**rest, **pin}, "Pinnacle"
     if not per:
         return {}, ""
     return {k: round(statistics.median(v), 3) for k, v in per.items()}, f"Median {max(len(v) for v in per.values())} Buchm."
 
 
-def pick_live(odds):
+def pick_live(odds, goals_now=0):
     out = {}
+    ng = {}
     for bet in odds or []:
         name = str(bet.get("name", "")).lower()
         for v in bet.get("values", []):
@@ -98,6 +102,13 @@ def pick_live(odds):
                 h = fnum(v.get("handicap"))
                 if h == 2.5 and val in ("over", "under"):
                     out["O2.5" if val == "over" else "U2.5"] = q
+            elif ("next goal" in name or "team to score next" in name or "which team will score" in name) and "half" not in name:
+                k = {"home": "NG1", "1": "NG1", "away": "NG2", "2": "NG2", "no goal": "NG0", "none": "NG0"}.get(val)
+                if k:
+                    ng.setdefault(fnum(v.get("handicap")), {})[k] = q
+    if ng:
+        line = goals_now + 1 if (goals_now + 1) in ng else next(iter(ng))
+        out.update(ng[line])
     return out
 
 
@@ -170,7 +181,7 @@ def main(target):
             print("live odds", lid, e)
             continue
         for f in games:
-            q = pick_live(lo.get(f["fixture"]["id"]))
+            q = pick_live(lo.get(f["fixture"]["id"]), (f["goals"]["home"] or 0) + (f["goals"]["away"] or 0))
             if not q:
                 continue
             pt = {"t": stamp, "phase": "live", "min": f["fixture"]["status"].get("elapsed"),
