@@ -2218,7 +2218,7 @@ def overview_body():
             st.markdown('<div class="wr-status bad">Gerade passt kein Spiel zum Filter. Die Übersicht prüft automatisch weiter.</div>', unsafe_allow_html=True)
     for r in rows:
         st.markdown(ov_card(r), unsafe_allow_html=True)
-        if st.button("📊 Spiel öffnen: Quoten, Verlauf & Form ›", key=f"ov_open_{r['fid']}", use_container_width=True):
+        if st.button("📊 Spiel öffnen: Quoten & Form ›", key=f"ov_open_{r['fid']}", use_container_width=True):
             st.session_state["detail_fid"] = r["fid"]
             st.rerun()
     st.markdown('<p class="wr-small">Für Tipps mit Quote und Einsatz: oben ⚡ Schnell-Check mit dem Teamnamen. Statistik ist keine Garantie. Wetten ab 18.</p>', unsafe_allow_html=True)
@@ -2774,9 +2774,6 @@ def detail_body(bank):
     f = next((x for x in fx if x["fixture"]["id"] == fid), None)
     if not f:
         st.markdown('<div class="wr-card"><b>Das Spiel läuft nicht mehr live</b> (abgepfiffen oder unterbrochen).</div>', unsafe_allow_html=True)
-        pts = merged_history(fid)
-        if pts:
-            history_charts(pts, "Spiel", "Heim", "Auswärts", fid)
         return
     r = scan_one(f)
     home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
@@ -2785,25 +2782,11 @@ def detail_body(bank):
     # 1) Vorab vs. live
     st.markdown('<div class="wr-h2">💶 Quoten: vor dem Spiel vs. jetzt</div>', unsafe_allow_html=True)
     pre_vs_live_block(r)
-    try:
-        pre, _ = pick_pre(prematch_odds(fid))
-    except Exception:
-        pre = {}
-    try:
-        lv = pick_live_main(live_odds(fid), r["gh"] + r["ga"])
-    except Exception:
-        lv = {}
-    if r["has_stats"]:
-        add_live_snapshot(r, lv, pre)
 
     # 2) Form
     if st.toggle("📜 Letzte 5 Spiele & Direktvergleich", key=f"dt_h_{fid}"):
         history_block(f)
 
-    # 3) Verlauf übers ganze Spiel (ganz unten)
-    st.markdown('<div class="wr-h2">📈 Verlauf übers ganze Spiel</div>', unsafe_allow_html=True)
-    pts = merged_history(fid)
-    history_charts(pts, f"{home} – {away}", home, away, fid)
 
 
 def history_charts(pts, title, home, away, fid):
