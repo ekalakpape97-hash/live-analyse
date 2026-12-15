@@ -479,10 +479,14 @@ def analyse(odds_resp, m, minute, pin=None, m_ht=None):
             dc = re.search(r"double", norm(plain)) is not None
             full = (len(grp) >= 3 and dc and 1.85 < s < 2.7) or (not dc and len(grp) >= 2 and 0.95 < s < 1.4)
             base = s / 2 if dc else s
+            ng_mk = re.search(NG_RX, norm(plain)) is not None
+            two_way = ng_mk and not any(re.search(r"no ?goal|none|neither|^no$", norm(v["value"])) for v in grp)
             for v in grp:
                 q = fnum(v["odd"])
                 p_mk = (1 / q) / base if full else (1 / q) / 1.06
                 pm = p_model(mm, plain, v["value"], v.get("handicap"))
+                if two_way and pm is not None and (1 - mm["p0"]) > 0.01:
+                    pm = pm / (1 - mm["p0"])   # Markt ohne „kein Tor“: Chance, WENN noch ein Tor fällt
                 if pm is not None and (pm > 0.995 or pm < 0.005):
                     continue   # Markt schon entschieden (z. B. Über 0,5 bei 1:0)
                 mkt = ("1. HZ " if hz else "") + market_de(plain)
@@ -2160,16 +2164,24 @@ def ov_card(r):
             f'<div class="wr-small">{H(xg)}Torschüsse {sot("home")}:{sot("away")} · Tempo {de(m["tempo"])}×{H(mo)}</div></div>')
 
 
+OV_MAX_STATS = 30   # so viele Spiele bekommen Statistik (1 Abfrage pro Spiel und Aktualisierung)
+
+
 def overview_body():
     try:
         fx = live_fixtures()
     except Exception as e:
         st.error(f"Live-Spiele konnten nicht geladen werden: {e}")
         return
-    alle = st.session_state.get("ov_alle", False)
-    fx = [f for f in fx if f["fixture"]["status"].get("short") not in ("BT", "P")]
+    alle = st.session_state.get("ov_alle", True)
+    fx = [f for f in fx if f["fixture"]["status"].get("short") not in ("P",)]
     sel = fx if alle else [f for f in fx if f["league"].get("id") in TOP_LIGEN]
-    sel = sorted(sel, key=lambda f: (f["league"].get("id") not in TOP_LIGEN, -(f["fixture"]["status"].get("elapsed") or 0)))[:20]
+    # Top-Ligen zuerst, dann Spiele im Wettfenster, dann der Rest – alle Minuten
+    sel = sorted(sel, key=lambda f: (f["league"].get("id") not in TOP_LIGEN,
+                                     not (MIN_FROM <= (f["fixture"]["status"].get("elapsed") or 0) <= MIN_TO),
+                                     f["fixture"]["status"].get("elapsed") or 0))
+    rest = sel[OV_MAX_STATS:]
+    sel = sel[:OV_MAX_STATS]
     try:
         from zoneinfo import ZoneInfo
         now = datetime.now(ZoneInfo("Europe/Berlin")).strftime("%H:%M")
@@ -2208,7 +2220,7 @@ def overview_body():
     elif flt.startswith("🧊"):
         rows = [r for r in rows if r["has_stats"] and r["p1"] < 0.4]
         rows.sort(key=lambda r: r["p1"])
-    st.markdown(f'<p class="wr-small">Stand {H(now)} Uhr · {len(rows)} Spiele live · {len(win)} im Wettfenster (Minute 55–80) · '
+    st.markdown(f'<p class="wr-small">Stand {H(now)} Uhr · {len(rows) + len(rest)} Spiele live · {len(win)} im Wettfenster (Minute 55–80) · '
                 f'API übrig: {H(st.session_state.get("af_left", "?"))}</p>', unsafe_allow_html=True)
     if flt == "Alle Spiele":
         rows.sort(key=lambda r: (not (MIN_FROM <= r["minute"] <= MIN_TO), not r["has_stats"], -r["minute"]))
@@ -2221,13 +2233,19 @@ def overview_body():
         if st.button("📊 Spiel öffnen: Quoten & Form ›", key=f"ov_open_{r['fid']}", use_container_width=True):
             st.session_state["detail_fid"] = r["fid"]
             st.rerun()
+    if rest:
+        st.markdown(f'<div class="wr-h2">Weitere {len(rest)} Live-Spiele</div><div class="wr-card">' + "".join(
+            f'<p style="margin:4px 0"><b>{x["fixture"]["status"].get("elapsed") or 0}\'</b> {H(x["teams"]["home"]["name"])} '
+            f'{x["goals"]["home"]}:{x["goals"]["away"]} {H(x["teams"]["away"]["name"])} <span class="wr-small">· {H(x["league"].get("country", ""))} {H(x["league"]["name"])}</span></p>'
+            for x in rest) + '<p class="wr-small">Ohne Statistik, um Abfragen zu sparen. Für eine Analyse: oben ⚡ Schnell-Check mit dem Teamnamen.</p></div>',
+            unsafe_allow_html=True)
     st.markdown('<p class="wr-small">Für Tipps mit Quote und Einsatz: oben ⚡ Schnell-Check mit dem Teamnamen. Statistik ist keine Garantie. Wetten ab 18.</p>', unsafe_allow_html=True)
 
 
 def overview_tab(bank):
     c1, c2 = st.columns(2)
     with c1:
-        st.toggle("Alle Ligen", value=False, key="ov_alle")
+        st.toggle("Alle Ligen", value=True, key="ov_alle")
     with c2:
         auto = st.toggle("Auto alle 2 Min.", value=True, key="ov_auto")
     st.selectbox("Filter", ["Alle Spiele", "🎯 Wer schießt eher das nächste Tor? (klarer Favorit)", "🔥 Tor fällt wahrscheinlich", "🧊 Eher kein Tor mehr"],
@@ -2659,10 +2677,21 @@ def pick_live_main(od, goals_now=0):
             elif re.search(NG_RX, name) and "half" not in name:
                 k = {"home": "NG1", "1": "NG1", "away": "NG2", "2": "NG2", "no goal": "NG0", "none": "NG0", "neither": "NG0"}.get(val)
                 if k:
-                    ng.setdefault(fnum(v.get("handicap")), {})[k] = q
+                    ng.setdefault((name, fnum(v.get("handicap"))), {})[k] = q
     if ng:
-        line = goals_now + 1 if (goals_now + 1) in ng else next(iter(ng))
-        out.update(ng[line])
+        def ok(g):
+            if "NG1" not in g or "NG2" not in g:
+                return False
+            s_ = sum(1 / x for x in g.values())
+            return 0.98 < s_ < 1.25
+        cands = [(key, g) for key, g in ng.items() if ok(g)]
+        pref = [c for c in cands if c[0][1] == goals_now + 1] or cands
+        three = [c for c in pref if "NG0" in c[1]]
+        best = (three or pref or [None])[0]
+        if best:
+            out.update(best[1])
+            if "NG0" not in best[1]:
+                out["NG_2WAY"] = True
     return out
 
 
@@ -2685,6 +2714,9 @@ def pre_vs_live_block(r):
     pm = {"1": p_model(m, "Match Winner", "Home", None), "X": p_model(m, "Match Winner", "Draw", None), "2": p_model(m, "Match Winner", "Away", None),
           "O2.5": p_model(m, "Over/Under", "Over", "2.5"), "U2.5": p_model(m, "Over/Under", "Under", "2.5"),
           "NG1": p_model(m, "Next Goal", "Home", None), "NG0": p_model(m, "Next Goal", "No Goal", None), "NG2": p_model(m, "Next Goal", "Away", None)}
+    if lv.get("NG_2WAY") and (1 - m["p0"]) > 0.01:
+        # Buchmacher-Markt ohne „kein Tor“ (Einsatz zurück, wenn kein Tor fällt) -> Chance, WENN ein Tor fällt
+        pm["NG1"], pm["NG2"], pm["NG0"] = pm["NG1"] / (1 - m["p0"]), pm["NG2"] / (1 - m["p0"]), None
     who = {"1": home, "X": "Unentschieden", "2": away, "O2.5": "Über 2,5", "U2.5": "Unter 2,5",
            "NG1": f"Nächstes Tor {home}", "NG0": "Kein Tor mehr", "NG2": f"Nächstes Tor {away}"}
     labels = dict(QLAB, NG1=f"Nächstes Tor {home}", NG2=f"Nächstes Tor {away}")
@@ -2692,7 +2724,8 @@ def pre_vs_live_block(r):
     for k in ("1", "X", "2", "O2.5", "U2.5", "NG1", "NG0", "NG2"):
         if k == "NG1" and any(x in pre or x in lv for x in ("NG1", "NG0", "NG2")):
             rows += '<tr><td colspan="6" class="wr-small" style="padding-top:8px"><b>Wer schießt das nächste Tor?</b>' + \
-                    (' (Vorab = „erstes Tor“ – nur bei 0:0 direkt vergleichbar)' if r["gh"] + r["ga"] else ' (Vorab = „erstes Tor“)') + '</td></tr>'
+                    (' (Vorab = „erstes Tor“ – nur bei 0:0 direkt vergleichbar)' if r["gh"] + r["ga"] else ' (Vorab = „erstes Tor“)') + \
+                    (' · Live-Markt ohne „kein Tor“: Statistik = Chance, <i>wenn</i> noch ein Tor fällt' if lv.get("NG_2WAY") else "") + '</td></tr>'
         a, b, p = pre.get(k), lv.get(k), pm.get(k)
         if a is None and b is None:
             continue
