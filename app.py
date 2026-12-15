@@ -2216,7 +2216,8 @@ def overview_body():
         st.markdown(ov_card(r), unsafe_allow_html=True)
         if st.toggle("📜 Letzte 5 Spiele & Direktvergleich", key=f"ov_h_{r['fid']}"):
             history_block(r["f"])
-        if st.toggle("📈 Quotenverlauf (vor dem Spiel bis live)", key=f"ov_q_{r['fid']}"):
+        if st.toggle("📈 Quoten: vor dem Spiel vs. jetzt live", key=f"ov_q_{r['fid']}"):
+            pre_vs_live_block(r)
             odds_history_block(r["f"])
     st.markdown('<p class="wr-small">Für Tipps mit Quote und Einsatz: oben ⚡ Schnell-Check mit dem Teamnamen. Statistik ist keine Garantie. Wetten ab 18.</p>', unsafe_allow_html=True)
 
@@ -2550,9 +2551,7 @@ def odds_history_block(f):
     data = load_odds_history(f["fixture"]["id"])
     home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
     if not data or not data.get("points"):
-        st.markdown('<div class="wr-card" style="margin-top:-6px"><b>Noch kein Quotenverlauf für dieses Spiel.</b>'
-                    '<p class="wr-small">Der Quoten-Rekorder auf GitHub speichert alle 10 Minuten (vor dem Spiel stündlich, ab 2 Std. vor Anpfiff alle 10 Min., live alle 10 Min.). '
-                    'Spiele, die vor dem Einrichten schon liefen, haben nur einen Teil des Verlaufs.</p></div>', unsafe_allow_html=True)
+        st.markdown('<p class="wr-small">📈 Ganzer Verlauf als Diagramm: erscheint hier, sobald der Quoten-Rekorder auf GitHub läuft.</p>', unsafe_allow_html=True)
         return
     pts = data["points"]
     pre = [p for p in pts if p["phase"] == "pre"]
@@ -2599,6 +2598,101 @@ def odds_history_block(f):
                 + "".join(f'<p style="margin:6px 0">{H(h)}</p>' for h in hints)
                 + f'<p class="wr-small" style="margin:6px 0 0">Vorab-Quelle: {H(src)} · {len(pre)} Vorab- und {len(live)} Live-Punkte · '
                   'Eröffnung = erste gespeicherte Quote.</p></div>', unsafe_allow_html=True)
+
+
+# ---------------- Vorab-Quote (letzter Stand vor Anpfiff) vs. Live-Quote ----------------
+def pick_pre(books):
+    """Pinnacle, sonst Median aller Buchmacher: 1/X/2 und Über/Unter 2,5."""
+    import statistics
+    per, pin = {}, {}
+    for bk in books or []:
+        is_pin = "pinnacle" in norm(bk.get("name", ""))
+        for bet in bk.get("bets", []):
+            name = norm(bet.get("name", ""))
+            for v in bet.get("values", []):
+                val, q = norm(v.get("value", "")), fnum(v.get("odd"))
+                if not q:
+                    continue
+                key = None
+                if name == "match winner":
+                    key = {"home": "1", "draw": "X", "away": "2"}.get(val)
+                elif name == "goals over/under":
+                    key = {"over 2.5": "O2.5", "under 2.5": "U2.5"}.get(val)
+                if key:
+                    per.setdefault(key, []).append(q)
+                    if is_pin:
+                        pin[key] = q
+    if len(pin) >= 3:
+        return pin, "Pinnacle"
+    if not per:
+        return {}, ""
+    return {k: statistics.median(v) for k, v in per.items()}, f"Schnitt von {max(len(v) for v in per.values())} Buchmachern"
+
+
+def pick_live_main(od):
+    out = {}
+    if not od:
+        return out
+    for bet in od[0].get("odds", []):
+        name = norm(bet.get("name", ""))
+        for v in bet.get("values", []):
+            if v.get("suspended"):
+                continue
+            val, q = norm(v.get("value", "")), fnum(v.get("odd"))
+            if not q:
+                continue
+            if re.search(r"^(fulltime result|match winner|1x2)$", name):
+                k = {"home": "1", "draw": "X", "away": "2"}.get(val)
+                if k:
+                    out[k] = q
+            elif re.search(r"^(over/under line|over/under|match goals)$", name) and fnum(v.get("handicap")) == 2.5 and val in ("over", "under"):
+                out["O2.5" if val == "over" else "U2.5"] = q
+    return out
+
+
+def pre_vs_live_block(r):
+    f, m = r["f"], r["m"]
+    fid = f["fixture"]["id"]
+    home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
+    with st.spinner("Hole Vorab- und Live-Quoten …"):
+        try:
+            pre, src = pick_pre(prematch_odds(fid))
+        except Exception:
+            pre, src = {}, ""
+        try:
+            lv = pick_live_main(live_odds(fid))
+        except Exception:
+            lv = {}
+    if not pre and not lv:
+        st.markdown('<div class="wr-status bad">Für dieses Spiel gibt es weder Vorab- noch Live-Quoten bei API-Football.</div>', unsafe_allow_html=True)
+        return
+    pm = {"1": p_model(m, "Match Winner", "Home", None), "X": p_model(m, "Match Winner", "Draw", None), "2": p_model(m, "Match Winner", "Away", None),
+          "O2.5": p_model(m, "Over/Under", "Over", "2.5"), "U2.5": p_model(m, "Over/Under", "Under", "2.5")}
+    who = {"1": home, "X": "Unentschieden", "2": away, "O2.5": "Über 2,5", "U2.5": "Unter 2,5"}
+    rows, tips = "", []
+    for k in ("1", "X", "2", "O2.5", "U2.5"):
+        a, b, p = pre.get(k), lv.get(k), pm.get(k)
+        if a is None and b is None:
+            continue
+        ch = (b / a - 1) * 100 if a and b else None
+        val = (p * b - 1) * 100 if p is not None and b else None
+        if p is not None and (p > 0.995 or p < 0.005):
+            val = None
+        col = "var(--good)" if val is not None and val >= VALUE_MIN else "var(--bad)" if val is not None and val < 0 else "inherit"
+        rows += (f'<tr><td><b>{H(QLAB[k])}</b></td><td>{de(a) if a else "–"}</td><td>{de(b) if b else "–"}</td>'
+                 f'<td>{(("▲ +" if ch > 0 else "▼ ") + de(ch, 0) + " %") if ch is not None and abs(ch) >= 1 else "–"}</td>'
+                 f'<td>{de(p * 100, 0) + " %" if p is not None else "–"}</td>'
+                 f'<td style="color:{col};font-weight:700">{("+" if val >= 0 else "") + de(val, 0) + " %" if val is not None else "–"}</td></tr>')
+        if ch is not None and val is not None and ch >= 15 and val >= VALUE_MIN and Q_MIN <= b <= 2.2:
+            tips.append(f"✅ {who[k]}: vor dem Spiel {de(a)}, jetzt {de(b)} (+{de(ch, 0)} %) – die Statistik sieht {de(p * 100, 0)} %, das ist Value von +{de(val, 0)} %.")
+        elif ch is not None and ch >= 25 and (val is None or val < 0):
+            tips.append(f"⚠️ {who[k]}: Quote stark gestiegen ({de(a)} → {de(b)}), aber die Live-Statistik gibt das nicht her – kein Value.")
+    st.markdown('<div class="wr-card" style="margin-top:-6px"><b>Vor dem Spiel vs. jetzt live</b>'
+                '<table style="width:100%;border-collapse:collapse;font-size:.92rem;margin-top:6px">'
+                '<tr class="wr-small"><td>Wette</td><td>Vorab</td><td>Live</td><td>Änderung</td><td>Statistik</td><td>Value</td></tr>' + rows + '</table>'
+                + "".join(f'<p style="margin:6px 0">{H(t)}</p>' for t in tips)
+                + f'<p class="wr-small" style="margin:6px 0 0">Vorab = letzter Stand vor Anpfiff ({H(src) or "keine Daten"}) · Value = Statistik-Chance × Live-Quote − 1 · '
+                  'Eine stark gestiegene Quote ist nur dann gut, wenn die Statistik sie auch hergibt.</p></div>', unsafe_allow_html=True)
 
 
 ui()
