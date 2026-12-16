@@ -2789,19 +2789,24 @@ def pre_vs_live_block(r):
            "NG1": f"Nächstes Tor {home}", "NG0": "Kein Tor mehr", "NG2": f"Nächstes Tor {away}"}
     labels = dict(QLAB, NG1=f"Nächstes Tor {home}", NG2=f"Nächstes Tor {away}")
     for k, (lo_, hi_) in pr_rng.items():
+        if k.startswith("NG") and r["gh"] + r["ga"] > 0:
+            continue
         update_range(fid, k, lo_, "vorab")
         update_range(fid, k, hi_, "vorab")
     for k, q_ in lv.items():
         if k != "NG_2WAY":
             update_range(fid, k, q_, r["minute"])
-    rng = odds_range_store().get(fid, {})
+    rng = dict(odds_range_store().get(fid, {}))
+    if r["gh"] + r["ga"] > 0:   # alte "erstes Tor"-Werte nicht mehr zeigen
+        for k in ("NG1", "NG0", "NG2"):
+            if k in rng and "vorab" in (rng[k][0][1], rng[k][1][1]):
+                rng.pop(k)
     def mm_txt(k):
         if k not in rng:
-            return "–"
+            return ""
         (lo_, lm), (hi_, hm) = rng[k]
-        tag = lambda m_: "" if m_ is None else (" v" if m_ == "vorab" else f" {m_}'")
-        return (f'<span style="color:var(--bad)">{de(lo_)}</span><span class="wr-small">{tag(lm)}</span><br>'
-                f'<span style="color:var(--good)">{de(hi_)}</span><span class="wr-small">{tag(hm)}</span>')
+        tag = lambda m_: "" if m_ is None else (" vorab" if m_ == "vorab" else f" {m_}'")
+        return (f'Tief <b style="color:var(--bad)">{de(lo_)}</b>{tag(lm)} · Hoch <b style="color:var(--good)">{de(hi_)}</b>{tag(hm)}')
     # Markt-Chance (Marge raus) je Gruppe
     pmk = {}
     for grp in (("1", "X", "2"), ("O2.5", "U2.5"), ("NG1", "NG0", "NG2")):
@@ -2813,19 +2818,19 @@ def pre_vs_live_block(r):
                     pmk[k] = (1 / q) / s_
     def passt(k, p, b):
         if p is None or k not in pmk or p > 0.995 or p < 0.005:
-            return "–", None
+            return "", None
         d = (p - pmk[k]) * 100
         if abs(d) <= 5:
-            return f'<span style="color:var(--good)">✅ passt</span><br><span class="wr-small">Markt {de(pmk[k] * 100, 0)} %</span>', d
+            return f'<span style="color:var(--good)">✅ passt</span> (Markt {de(pmk[k] * 100, 0)} %)', d
         if d > 5:
-            return f'<span style="color:var(--h)">📈 Stat. +{de(d, 0)}</span><br><span class="wr-small">Markt {de(pmk[k] * 100, 0)} %</span>', d
-        return f'<span style="color:var(--bad)">📉 Markt +{de(-d, 0)}</span><br><span class="wr-small">Markt {de(pmk[k] * 100, 0)} %</span>', d
+            return f'<span style="color:var(--h)">📈 Statistik +{de(d, 0)}</span> (Markt {de(pmk[k] * 100, 0)} %)', d
+        return f'<span style="color:var(--bad)">📉 Markt +{de(-d, 0)}</span> (Markt {de(pmk[k] * 100, 0)} %)', d
     rows, tips, fits = "", [], []
     for k in ("1", "X", "2", "O2.5", "U2.5", "NG1", "NG0", "NG2"):
         if k == "NG1" and any(x in pre or x in lv for x in ("NG1", "NG0", "NG2")):
-            rows += '<tr><td colspan="7" class="wr-small" style="padding-top:8px"><b>Wer schießt das nächste Tor?</b>' + \
+            rows += '<div class="wr-small" style="padding:10px 0 2px;border-top:1px solid var(--line)"><b>Wer schießt das nächste Tor?</b>' + \
                     (' (Vorab = „erstes Tor“ – nur bei 0:0 direkt vergleichbar)' if r["gh"] + r["ga"] else ' (Vorab = „erstes Tor“)') + \
-                    (' · Live-Markt ohne „kein Tor“: Statistik = Chance, <i>wenn</i> noch ein Tor fällt' if lv.get("NG_2WAY") else "") + '</td></tr>'
+                    (' · Live-Markt ohne „kein Tor“: Statistik = Chance, <i>wenn</i> noch ein Tor fällt' if lv.get("NG_2WAY") else "") + '</div>'
         a, b, p = pre.get(k), lv.get(k), pm.get(k)
         if a is None and b is None:
             continue
@@ -2833,7 +2838,9 @@ def pre_vs_live_block(r):
         val = (p * b - 1) * 100 if p is not None and b else None
         if p is not None and (p > 0.995 or p < 0.005):
             val = None
-        col = "var(--good)" if val is not None and val >= VALUE_MIN else "var(--bad)" if val is not None and val < 0 else "inherit"
+        out_plan = b is not None and not (Q_HIDE <= b <= 2.2)
+        col = ("var(--mut)" if out_plan else "var(--good)" if val is not None and val >= VALUE_MIN
+               else "var(--bad)" if val is not None and val < 0 else "inherit")
         if k.startswith("NG") and r["gh"] + r["ga"] > 0:
             a = None   # "erstes Tor" vorab passt nicht mehr, wenn schon Tore gefallen sind
             ch = None
@@ -2841,23 +2848,26 @@ def pre_vs_live_block(r):
         if d is not None and b and p is not None:
             fits.append((k, d, p, b, val))
         ch_txt = (("▲ +" if ch > 0 else "▼ ") + de(ch, 0) + " %") if ch is not None and abs(ch) >= 1 else ""
-        rows += (f'<tr><td><b>{H(labels[k])}</b></td><td>{de(a) if a else "–"}</td>'
-                 f'<td>{de(b) if b else "–"}' + (f'<br><span class="wr-small">{ch_txt}</span>' if ch_txt else "") + '</td>'
-                 f'<td style="line-height:1.15">{mm_txt(k)}</td>'
-                 f'<td>{de(p * 100, 0) + " %" if p is not None else "–"}</td>'
-                 f'<td style="line-height:1.15">{ptxt}</td>'
-                 f'<td style="color:{col};font-weight:700">{("+" if val >= 0 else "") + de(val, 0) + " %" if val is not None else "–"}</td></tr>')
+        val_txt = (("+" if val >= 0 else "") + de(val, 0) + " %") if val is not None else "–"
+        rows += ('<div style="padding:8px 0;border-top:1px solid var(--line)">'
+                 f'<div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline">'
+                 f'<b>{H(labels[k])}</b><span style="white-space:nowrap"><b style="font-size:1.15rem">{de(b) if b else "–"}</b>'
+                 f'<span class="wr-small"> live</span> · Value <b style="color:{col}">{val_txt}</b></span></div>'
+                 f'<div class="wr-small">Vorab {de(a) if a else "–"}' + (f' → {ch_txt}' if ch_txt else "") +
+                 (f' · {mm_txt(k)}' if mm_txt(k) else "") + '</div>'
+                 f'<div class="wr-small">Statistik <b>{de(p * 100, 0) + " %" if p is not None else "–"}</b>' + (f' · {ptxt}' if ptxt else "") +
+                 (' · <i>Quote außerhalb deines Plans</i>' if out_plan else "") + '</div></div>')
         if ch is not None and val is not None and ch >= 15 and val >= VALUE_MIN and Q_MIN <= b <= 2.2:
             tips.append(f"✅ {who[k]}: vor dem Spiel {de(a)}, jetzt {de(b)} (+{de(ch, 0)} %) – die Statistik sieht {de(p * 100, 0)} %, das ist Value von +{de(val, 0)} %.")
         elif ch is not None and ch >= 25 and (val is None or val < 0):
             tips.append(f"⚠️ {who[k]}: Quote stark gestiegen ({de(a)} → {de(b)}), aber die Live-Statistik gibt das nicht her – kein Value.")
     st.markdown('<div class="wr-card" style="margin-top:-6px"><b>Vor dem Spiel vs. jetzt live</b>'
-                '<table style="width:100%;border-collapse:collapse;font-size:.92rem;margin-top:6px">'
-                '<tr class="wr-small"><td>Wette</td><td>Vorab</td><td>Live</td><td>Tief / Hoch</td><td>Statistik</td><td>Passt?</td><td>Value</td></tr>' + rows + '</table>'
+                '<div style="margin-top:6px">' + rows + '</div>'
                 + fit_summary(fits, who, r["minute"])
                 + "".join(f'<p style="margin:6px 0">{H(t)}</p>' for t in tips)
                 + f'<p class="wr-small" style="margin:6px 0 0">Vorab = letzter Stand vor Anpfiff ({H(src) or "keine Daten"}) · '
-                  'Tief/Hoch = niedrigste (rot) und höchste (grün) Quote: vorab über alle Buchmacher (v) und live, seit die App das Spiel abfragt (mit Minute) · '
+                  'Tief/Hoch = niedrigste und höchste Quote: vorab über alle Buchmacher und live, seit die App das Spiel abfragt (mit Minute) · '
+                  'Value grau = Quote außerhalb 1,35–2,20: dort ist die Statistik zu ungenau · '
                   'Passt? = Statistik vs. Markt-Chance (Live-Quote ohne Marge): ✅ bis 5 Punkte Unterschied, 📈 Statistik sieht mehr (Value-Chance), 📉 Markt sieht mehr (Vorsicht) · '
                   'Value = Statistik-Chance × Live-Quote − 1 · '
                   'Eine stark gestiegene Quote ist nur dann gut, wenn die Statistik sie auch hergibt.</p></div>', unsafe_allow_html=True)
