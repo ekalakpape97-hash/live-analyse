@@ -38,7 +38,7 @@ def secret(name):
 
 
 AF_KEY = str(secret("APIFOOTBALL_KEY")).strip().strip('"').strip("'").strip("“”„").strip()
-ODDS_KEY = secret("ODDS_API_KEY")
+ODDS_KEY = _clean_key = str(secret("ODDS_API_KEY") or "").strip().strip('"').strip("'").strip("“”„").strip()
 PASSWORT = secret("APP_PASSWORT")
 _clean = lambda x: str(x or "").strip().strip('"').strip("'").strip("“”„").strip()
 CLAUDE_KEY = _clean(secret("ANTHROPIC_API_KEY"))
@@ -811,7 +811,9 @@ def ui():
 
     quick_check(bank)
 
-    tab_ov, tab_live, tab_bm, tab_chat, tab_val, tab_scan, tab_pre = st.tabs(["🏠 Übersicht", "🔴 Live", "🏦 Buchmacher", "💬 Fragen", "💎 Value", "🎯 Scanner", "📅 Heute"])
+    tab_ov, tab_live, tab_bm, tab_chat, tab_val, tab_scan, tab_pre, tab_ten = st.tabs(["🏠 Übersicht", "🔴 Live", "🏦 Buchmacher", "💬 Fragen", "💎 Value", "🎯 Scanner", "📅 Heute", "🎾 Tennis"])
+    with tab_ten:
+        tennis_tab(bank)
     with tab_ov:
         overview_tab(bank)
     with tab_live:
@@ -2695,15 +2697,58 @@ def pick_live_main(od, goals_now=0):
     return out
 
 
+@st.cache_resource
+def odds_range_store():
+    return {}
+
+
+def pre_ranges(books):
+    """Niedrigste/höchste Vorab-Quote über alle Buchmacher."""
+    rng = {}
+    for bk in books or []:
+        for bet in bk.get("bets", []):
+            name = norm(bet.get("name", ""))
+            for v in bet.get("values", []):
+                val, q = norm(v.get("value", "")), fnum(v.get("odd"))
+                if not q:
+                    continue
+                key = None
+                if name == "match winner":
+                    key = {"home": "1", "draw": "X", "away": "2"}.get(val)
+                elif name == "goals over/under":
+                    key = {"over 2.5": "O2.5", "under 2.5": "U2.5"}.get(val)
+                elif re.search(NG_RX, name) and "half" not in name:
+                    key = {"home": "NG1", "away": "NG2", "draw": "NG0", "no goal": "NG0", "none": "NG0"}.get(val)
+                if key:
+                    lo, hi = rng.get(key, (q, q))
+                    rng[key] = (min(lo, q), max(hi, q))
+    return rng
+
+
+def update_range(fid, key, q, minute=None):
+    """Merkt sich die niedrigste und höchste Quote (mit Minute), solange die App das Spiel abfragt."""
+    if not q:
+        return
+    st_ = odds_range_store().setdefault(fid, {})
+    lo, hi = st_.get(key, ((q, minute), (q, minute)))
+    if q < lo[0]:
+        lo = (q, minute)
+    if q > hi[0]:
+        hi = (q, minute)
+    st_[key] = (lo, hi)
+
+
 def pre_vs_live_block(r):
     f, m = r["f"], r["m"]
     fid = f["fixture"]["id"]
     home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
     with st.spinner("Hole Vorab- und Live-Quoten …"):
         try:
-            pre, src = pick_pre(prematch_odds(fid))
+            books_pre = prematch_odds(fid)
+            pre, src = pick_pre(books_pre)
+            pr_rng = pre_ranges(books_pre)
         except Exception:
-            pre, src = {}, ""
+            pre, src, pr_rng = {}, "", {}
         try:
             lv = pick_live_main(live_odds(fid), r["gh"] + r["ga"])
         except Exception:
@@ -2720,10 +2765,24 @@ def pre_vs_live_block(r):
     who = {"1": home, "X": "Unentschieden", "2": away, "O2.5": "Über 2,5", "U2.5": "Unter 2,5",
            "NG1": f"Nächstes Tor {home}", "NG0": "Kein Tor mehr", "NG2": f"Nächstes Tor {away}"}
     labels = dict(QLAB, NG1=f"Nächstes Tor {home}", NG2=f"Nächstes Tor {away}")
+    for k, (lo_, hi_) in pr_rng.items():
+        update_range(fid, k, lo_, "vorab")
+        update_range(fid, k, hi_, "vorab")
+    for k, q_ in lv.items():
+        if k != "NG_2WAY":
+            update_range(fid, k, q_, r["minute"])
+    rng = odds_range_store().get(fid, {})
+    def mm_txt(k):
+        if k not in rng:
+            return "–"
+        (lo_, lm), (hi_, hm) = rng[k]
+        tag = lambda m_: "" if m_ is None else (" v" if m_ == "vorab" else f" {m_}'")
+        return (f'<span style="color:var(--bad)">{de(lo_)}</span><span class="wr-small">{tag(lm)}</span><br>'
+                f'<span style="color:var(--good)">{de(hi_)}</span><span class="wr-small">{tag(hm)}</span>')
     rows, tips = "", []
     for k in ("1", "X", "2", "O2.5", "U2.5", "NG1", "NG0", "NG2"):
         if k == "NG1" and any(x in pre or x in lv for x in ("NG1", "NG0", "NG2")):
-            rows += '<tr><td colspan="6" class="wr-small" style="padding-top:8px"><b>Wer schießt das nächste Tor?</b>' + \
+            rows += '<tr><td colspan="7" class="wr-small" style="padding-top:8px"><b>Wer schießt das nächste Tor?</b>' + \
                     (' (Vorab = „erstes Tor“ – nur bei 0:0 direkt vergleichbar)' if r["gh"] + r["ga"] else ' (Vorab = „erstes Tor“)') + \
                     (' · Live-Markt ohne „kein Tor“: Statistik = Chance, <i>wenn</i> noch ein Tor fällt' if lv.get("NG_2WAY") else "") + '</td></tr>'
         a, b, p = pre.get(k), lv.get(k), pm.get(k)
@@ -2737,7 +2796,7 @@ def pre_vs_live_block(r):
         if k.startswith("NG") and r["gh"] + r["ga"] > 0:
             a = None   # "erstes Tor" vorab passt nicht mehr, wenn schon Tore gefallen sind
             ch = None
-        rows += (f'<tr><td><b>{H(labels[k])}</b></td><td>{de(a) if a else "–"}</td><td>{de(b) if b else "–"}</td>'
+        rows += (f'<tr><td><b>{H(labels[k])}</b></td><td>{de(a) if a else "–"}</td><td>{de(b) if b else "–"}</td><td style="line-height:1.15">{mm_txt(k)}</td>'
                  f'<td>{(("▲ +" if ch > 0 else "▼ ") + de(ch, 0) + " %") if ch is not None and abs(ch) >= 1 else "–"}</td>'
                  f'<td>{de(p * 100, 0) + " %" if p is not None else "–"}</td>'
                  f'<td style="color:{col};font-weight:700">{("+" if val >= 0 else "") + de(val, 0) + " %" if val is not None else "–"}</td></tr>')
@@ -2747,9 +2806,11 @@ def pre_vs_live_block(r):
             tips.append(f"⚠️ {who[k]}: Quote stark gestiegen ({de(a)} → {de(b)}), aber die Live-Statistik gibt das nicht her – kein Value.")
     st.markdown('<div class="wr-card" style="margin-top:-6px"><b>Vor dem Spiel vs. jetzt live</b>'
                 '<table style="width:100%;border-collapse:collapse;font-size:.92rem;margin-top:6px">'
-                '<tr class="wr-small"><td>Wette</td><td>Vorab</td><td>Live</td><td>Änderung</td><td>Statistik</td><td>Value</td></tr>' + rows + '</table>'
+                '<tr class="wr-small"><td>Wette</td><td>Vorab</td><td>Live</td><td>Tief / Hoch</td><td>Änderung</td><td>Statistik</td><td>Value</td></tr>' + rows + '</table>'
                 + "".join(f'<p style="margin:6px 0">{H(t)}</p>' for t in tips)
-                + f'<p class="wr-small" style="margin:6px 0 0">Vorab = letzter Stand vor Anpfiff ({H(src) or "keine Daten"}) · Value = Statistik-Chance × Live-Quote − 1 · '
+                + f'<p class="wr-small" style="margin:6px 0 0">Vorab = letzter Stand vor Anpfiff ({H(src) or "keine Daten"}) · '
+                  'Tief/Hoch = niedrigste (rot) und höchste (grün) Quote: vorab über alle Buchmacher (v) und live, seit die App das Spiel abfragt (mit Minute) · '
+                  'Value = Statistik-Chance × Live-Quote − 1 · '
                   'Eine stark gestiegene Quote ist nur dann gut, wenn die Statistik sie auch hergibt.</p></div>', unsafe_allow_html=True)
 
 
@@ -2873,6 +2934,183 @@ def detail_page(bank):
         frag(run_every=90)(detail_body)(bank)
     else:
         detail_body(bank)
+
+
+# ---------------- 🎾 Tennis (The Odds API): Pinnacle als faire Quote, alle Buchmacher + Betano ----------------
+ODDS_BASE = "https://api.the-odds-api.com/v4"
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def tennis_tournaments():
+    r = requests.get(f"{ODDS_BASE}/sports", params={"apiKey": ODDS_KEY}, timeout=20)   # kostet keine Credits
+    if r.status_code == 401:
+        raise RuntimeError("The-Odds-API-Key wird nicht akzeptiert (Streamlit → Secrets → ODDS_API_KEY prüfen).")
+    r.raise_for_status()
+    return [x for x in r.json() if str(x.get("key", "")).startswith("tennis") and x.get("active")]
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def tennis_odds(sport_key, regions):
+    r = requests.get(f"{ODDS_BASE}/sports/{sport_key}/odds", timeout=20,
+                     params={"apiKey": ODDS_KEY, "regions": regions, "markets": "h2h", "oddsFormat": "decimal"})
+    if r.status_code == 422:
+        return [], r.headers.get("x-requests-remaining", "?")
+    if r.status_code == 401:
+        raise RuntimeError("Key ungültig oder Credits aufgebraucht.")
+    r.raise_for_status()
+    return r.json(), r.headers.get("x-requests-remaining", "?")
+
+
+def tennis_match(ev):
+    """Faire Chance (Pinnacle, sonst Median), beste Quote, Betano-Quote je Spieler."""
+    import statistics
+    p1, p2 = ev.get("home_team"), ev.get("away_team")
+    books = {}
+    for bk in ev.get("bookmakers", []):
+        mk = next((m for m in bk.get("markets", []) if m.get("key") == "h2h"), None)
+        if not mk:
+            continue
+        pr = {o["name"]: fnum(o.get("price")) for o in mk.get("outcomes", [])}
+        if pr.get(p1) and pr.get(p2) and pr[p1] > 1 and pr[p2] > 1:
+            books[bk["key"]] = (bk.get("title", bk["key"]), pr[p1], pr[p2])
+    if not books:
+        return None
+    def fair(q1, q2):
+        s_ = 1 / q1 + 1 / q2
+        return (1 / q1) / s_, (s_ - 1) * 100
+    if "pinnacle" in books:
+        f1, pin_m = fair(books["pinnacle"][1], books["pinnacle"][2])
+        src = "Pinnacle"
+    elif len(books) >= 3:
+        f1 = statistics.median(fair(b[1], b[2])[0] for b in books.values())
+        src, pin_m = f"Median {len(books)} Buchm.", None
+    else:
+        return None
+    try:
+        start = datetime.fromisoformat(ev["commence_time"].replace("Z", "+00:00"))
+    except Exception:
+        start = None
+    live = bool(start and start <= datetime.now(timezone.utc))
+    out = {"p1": p1, "p2": p2, "f": {p1: f1, p2: 1 - f1}, "src": src, "live": live, "start": start,
+           "tour": ev.get("sport_title", ""), "books": books, "tips": []}
+    for name, idx in ((p1, 1), (p2, 2)):
+        cand = [(b[idx], k, b) for k, b in books.items() if k != "pinnacle"]
+        if not cand:
+            continue
+        q, key, b = max(cand)
+        marg = fair(b[1], b[2])[1]
+        p = out["f"][name]
+        t = {"markt": f'{"🔴 LIVE · " if live else ""}{p1} – {p2}', "auswahl": f"{name} gewinnt", "q": q, "book": b[0], "margin": marg,
+             "p_market": p, "p_model": p, "value": (p * q - 1) * 100, "pin_value": None, "hz": False,
+             "betano": next((bb[idx] for kk, bb in books.items() if "betano" in kk), None)}
+        t["lvl"], t["why_bad"], t["why_good"] = judge_tennis(t, src)
+        out["tips"].append(t)
+    return out
+
+
+def judge_tennis(t, src):
+    r, y, g = [], [], []
+    q, v = t["q"], t["value"]
+    if Q_MIN <= q <= Q_MAX:
+        g.append("Quote im Zielbereich")
+    elif q < Q_MIN:
+        y.append("Quote unter 1,40")
+    elif q <= 2.2:
+        y.append("Quote über 1,75 – Treffer eher unter 60 %")
+    else:
+        r.append("Quote zu hoch für den 60-%-Plan")
+    if v > 25:
+        r.append(f"Value +{de(v, 0)} % – zu schön, Quote wohl veraltet")
+    elif v >= VALUE_MIN:
+        g.append(f"Value +{de(v, 1)} % gegen {src}")
+    elif v >= 2:
+        y.append(f"nur +{de(v, 1)} % gegen {src}")
+    else:
+        r.append(f"Value {de(v, 1)} % – kein Vorteil")
+    if t["margin"] is not None and t["margin"] > MARGE_MAX:
+        y.append(f"Marge {de(t['margin'], 1)} % bei {t['book']}")
+    if src != "Pinnacle":
+        y.append("kein Pinnacle – Vergleich mit Median (schwächer)")
+    if t["markt"].startswith("🔴"):
+        y.append("Live: Quote kann sich jede Sekunde ändern – in der App prüfen")
+    if t.get("betano"):
+        bv = (t["p_market"] * t["betano"] - 1) * 100
+        (g if bv >= VALUE_MIN else y).append(f"Betano: {de(t['betano'])} ({'+' if bv >= 0 else ''}{de(bv, 1)} % Value)")
+    lvl = "no" if r else "small" if y else "go"
+    return lvl, r + y, g
+
+
+def tennis_tab(bank):
+    st.markdown('<p class="wr-small">Tennis-Quoten von The Odds API: Pinnacle (Marge rausgerechnet) = faire Chance. '
+                'Jeder andere Buchmacher wird dagegen geprüft – Betano extra ausgewiesen.</p>', unsafe_allow_html=True)
+    if not ODDS_KEY:
+        st.markdown('<div class="wr-card"><b>Für Tennis braucht die App deinen Key von The Odds API.</b>'
+                    '<ol style="margin:8px 0 0;padding-left:18px"><li>Key auf the-odds-api.com (Account) kopieren – gratis: 500 Credits/Monat.</li>'
+                    '<li>Streamlit → deine App → ⋮ → Settings → Secrets → neue Zeile:<br><code>ODDS_API_KEY = "dein-key"</code> → Save.</li></ol></div>',
+                    unsafe_allow_html=True)
+        return
+    try:
+        tours = tennis_tournaments()
+    except Exception as e:
+        st.error(f"Turniere konnten nicht geladen werden: {e}")
+        return
+    if not tours:
+        st.markdown('<div class="wr-card"><b>Gerade läuft kein Tennis-Turnier mit Quoten.</b><p class="wr-small">In der Winterpause (Mitte Dez.) ist das normal – ab Anfang Januar geht die Saison los.</p></div>',
+                    unsafe_allow_html=True)
+        return
+    names = {t["key"]: t.get("title", t["key"]) for t in tours}
+    wahl = st.multiselect("Turniere", list(names), default=list(names)[:4], format_func=lambda k: names[k], key="ten_tours")
+    betano = st.toggle("Betano mit abfragen (+1 Credit pro Turnier)", value=True, key="ten_betano")
+    nur = st.radio("Spiele", ["Alle", "Nur live", "Nur vor dem Spiel"], horizontal=True, key="ten_nur")
+    regions = "eu,de" if betano else "eu"
+    cost = len(wahl) * (2 if betano else 1)
+    st.markdown(f'<p class="wr-small">Kostet ca. <b>{cost} Credits</b> pro Laden · übrig: {H(st.session_state.get("odds_left", "?"))}</p>', unsafe_allow_html=True)
+    if st.button("🎾 Quoten laden", type="primary", use_container_width=True, key="ten_btn", disabled=not wahl):
+        matches, err = [], 0
+        with st.spinner("Hole Tennis-Quoten …"):
+            for k in wahl:
+                try:
+                    evs, left = tennis_odds(k, regions)
+                    st.session_state["odds_left"] = left
+                except Exception as e:
+                    err += 1
+                    st.session_state["ten_err"] = str(e)
+                    continue
+                for ev in evs:
+                    mm = tennis_match(ev)
+                    if mm:
+                        matches.append(mm)
+        st.session_state["ten_res"] = {"matches": matches, "err": err}
+    res = st.session_state.get("ten_res")
+    if not res:
+        return
+    ms = res["matches"]
+    if nur == "Nur live":
+        ms = [m for m in ms if m["live"]]
+    elif nur.startswith("Nur vor"):
+        ms = [m for m in ms if not m["live"]]
+    tips = sorted([t for m in ms for t in m["tips"] if t["lvl"] != "no"], key=lambda t: ({"go": 0, "small": 1}[t["lvl"]], -t["value"]))
+    st.markdown(f'<div class="wr-h2">🎾 Value: {sum(1 for t in tips if t["lvl"] == "go")} grün · {sum(1 for t in tips if t["lvl"] == "small")} gelb</div>'
+                f'<p class="wr-small">{len(ms)} Matches · {sum(1 for m in ms if m["live"])} live' + (f' · {res["err"]} Fehler: {H(st.session_state.get("ten_err", ""))}' if res["err"] else "") + '</p>'
+                + ("".join(tip_card(t, k, bank, f"bei {t['book']}") for k, t in enumerate(tips[:12], 1)) if tips else
+                   '<div class="wr-status bad">Kein Value gefunden – die Quoten sind gerade fair. Nicht setzen.</div>'),
+                unsafe_allow_html=True)
+    if ms:
+        rows = ""
+        for m in sorted(ms, key=lambda m: (not m["live"], m["start"] or datetime.max.replace(tzinfo=timezone.utc))):
+            when = "🔴 live" if m["live"] else (m["start"].astimezone().strftime("%d.%m. %H:%M") if m["start"] else "")
+            cells = ""
+            for name, idx in ((m["p1"], 1), (m["p2"], 2)):
+                best = max(m["books"].values(), key=lambda b: b[idx])
+                bet = next((b[idx] for k, b in m["books"].items() if "betano" in k), None)
+                cells += (f'<div style="display:flex;justify-content:space-between;gap:6px"><span>{H(name)}</span>'
+                          f'<span class="wr-small">fair {de(1 / m["f"][name]) if m["f"][name] > 0.01 else "–"} · beste {de(best[idx])}'
+                          + (f' · Betano {de(bet)}' if bet else "") + '</span></div>')
+            rows += f'<div style="margin:8px 0"><span class="wr-small">{H(when)} · {H(m["tour"])} · {H(m["src"])}</span>{cells}</div>'
+        with st.expander(f"Alle {len(ms)} Matches mit fairen Quoten"):
+            st.markdown(rows, unsafe_allow_html=True)
+    st.markdown('<p class="wr-small">Faire Quote = Pinnacle ohne Marge. Deine Betano-Quote muss mind. 5 % darüber liegen. Live ohne Spielstand – nach einem Break erst in der App gegenprüfen. Wetten ab 18.</p>',
+                unsafe_allow_html=True)
 
 
 ui()
