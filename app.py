@@ -2738,6 +2738,29 @@ def update_range(fid, key, q, minute=None):
     st_[key] = (lo, hi)
 
 
+def fit_summary(fits, who, minute):
+    """Kurzes Urteil: wo passen Statistik und Quote zusammen – und wo ist sogar Value?"""
+    if not fits:
+        return ""
+    in_window = MIN_FROM <= minute <= MIN_TO
+    best = [f for f in fits if 3 <= f[1] <= 15 and Q_MIN <= f[3] <= Q_MAX and (f[4] or 0) >= VALUE_MIN]
+    agree = [f for f in fits if abs(f[1]) <= 5 and f[2] >= 0.55 and Q_MIN <= f[3] <= Q_MAX]
+    clash = [f for f in fits if f[1] <= -10]
+    out = []
+    for k, d, p, q, v in sorted(best, key=lambda x: -(x[4] or 0))[:2]:
+        out.append(f'🟢 <b>{H(who[k])} @ {de(q)}</b>: Statistik {de(p * 100, 0)} % sieht mehr als der Markt (+{de(d, 0)} Punkte) – Value +{de(v, 0)} %, Quote in deinem Bereich'
+                   + ("" if in_window else f" · aber Minute {minute} ist außerhalb 55–80"))
+    for k, d, p, q, v in sorted(agree, key=lambda x: -x[2])[:2]:
+        out.append(f'✅ <b>{H(who[k])} @ {de(q)}</b>: Statistik und Quote passen ({de(p * 100, 0)} %) – richtige Richtung, aber fair bewertet, kein Extra-Vorteil')
+    for k, d, p, q, v in sorted(clash, key=lambda x: x[1])[:2]:
+        out.append(f'⚠️ <b>{H(who[k])}</b>: Markt sieht {de(-d, 0)} Punkte mehr als die Statistik – der Buchmacher weiß evtl. mehr (Rote Karte, Verletzung)')
+    if not out:
+        out.append("Keine klare Übereinstimmung – lieber nicht wetten.")
+    head = "Urteil: Statistik vs. Quote"
+    return (f'<div style="margin-top:10px;padding:8px 10px;border-radius:10px;background:rgba(180,80,26,.07)"><b>{head}</b>'
+            + "".join(f'<p style="margin:6px 0">{x}</p>' for x in out) + '</div>')
+
+
 def pre_vs_live_block(r):
     f, m = r["f"], r["m"]
     fid = f["fixture"]["id"]
@@ -2779,7 +2802,25 @@ def pre_vs_live_block(r):
         tag = lambda m_: "" if m_ is None else (" v" if m_ == "vorab" else f" {m_}'")
         return (f'<span style="color:var(--bad)">{de(lo_)}</span><span class="wr-small">{tag(lm)}</span><br>'
                 f'<span style="color:var(--good)">{de(hi_)}</span><span class="wr-small">{tag(hm)}</span>')
-    rows, tips = "", []
+    # Markt-Chance (Marge raus) je Gruppe
+    pmk = {}
+    for grp in (("1", "X", "2"), ("O2.5", "U2.5"), ("NG1", "NG0", "NG2")):
+        qs = {k: lv[k] for k in grp if lv.get(k)}
+        if len(qs) >= 2:
+            s_ = sum(1 / q for q in qs.values())
+            if 0.98 < s_ < 1.35:
+                for k, q in qs.items():
+                    pmk[k] = (1 / q) / s_
+    def passt(k, p, b):
+        if p is None or k not in pmk or p > 0.995 or p < 0.005:
+            return "–", None
+        d = (p - pmk[k]) * 100
+        if abs(d) <= 5:
+            return f'<span style="color:var(--good)">✅ passt</span><br><span class="wr-small">Markt {de(pmk[k] * 100, 0)} %</span>', d
+        if d > 5:
+            return f'<span style="color:var(--h)">📈 Stat. +{de(d, 0)}</span><br><span class="wr-small">Markt {de(pmk[k] * 100, 0)} %</span>', d
+        return f'<span style="color:var(--bad)">📉 Markt +{de(-d, 0)}</span><br><span class="wr-small">Markt {de(pmk[k] * 100, 0)} %</span>', d
+    rows, tips, fits = "", [], []
     for k in ("1", "X", "2", "O2.5", "U2.5", "NG1", "NG0", "NG2"):
         if k == "NG1" and any(x in pre or x in lv for x in ("NG1", "NG0", "NG2")):
             rows += '<tr><td colspan="7" class="wr-small" style="padding-top:8px"><b>Wer schießt das nächste Tor?</b>' + \
@@ -2796,9 +2837,15 @@ def pre_vs_live_block(r):
         if k.startswith("NG") and r["gh"] + r["ga"] > 0:
             a = None   # "erstes Tor" vorab passt nicht mehr, wenn schon Tore gefallen sind
             ch = None
-        rows += (f'<tr><td><b>{H(labels[k])}</b></td><td>{de(a) if a else "–"}</td><td>{de(b) if b else "–"}</td><td style="line-height:1.15">{mm_txt(k)}</td>'
-                 f'<td>{(("▲ +" if ch > 0 else "▼ ") + de(ch, 0) + " %") if ch is not None and abs(ch) >= 1 else "–"}</td>'
+        ptxt, d = passt(k, p, b)
+        if d is not None and b and p is not None:
+            fits.append((k, d, p, b, val))
+        ch_txt = (("▲ +" if ch > 0 else "▼ ") + de(ch, 0) + " %") if ch is not None and abs(ch) >= 1 else ""
+        rows += (f'<tr><td><b>{H(labels[k])}</b></td><td>{de(a) if a else "–"}</td>'
+                 f'<td>{de(b) if b else "–"}' + (f'<br><span class="wr-small">{ch_txt}</span>' if ch_txt else "") + '</td>'
+                 f'<td style="line-height:1.15">{mm_txt(k)}</td>'
                  f'<td>{de(p * 100, 0) + " %" if p is not None else "–"}</td>'
+                 f'<td style="line-height:1.15">{ptxt}</td>'
                  f'<td style="color:{col};font-weight:700">{("+" if val >= 0 else "") + de(val, 0) + " %" if val is not None else "–"}</td></tr>')
         if ch is not None and val is not None and ch >= 15 and val >= VALUE_MIN and Q_MIN <= b <= 2.2:
             tips.append(f"✅ {who[k]}: vor dem Spiel {de(a)}, jetzt {de(b)} (+{de(ch, 0)} %) – die Statistik sieht {de(p * 100, 0)} %, das ist Value von +{de(val, 0)} %.")
@@ -2806,10 +2853,12 @@ def pre_vs_live_block(r):
             tips.append(f"⚠️ {who[k]}: Quote stark gestiegen ({de(a)} → {de(b)}), aber die Live-Statistik gibt das nicht her – kein Value.")
     st.markdown('<div class="wr-card" style="margin-top:-6px"><b>Vor dem Spiel vs. jetzt live</b>'
                 '<table style="width:100%;border-collapse:collapse;font-size:.92rem;margin-top:6px">'
-                '<tr class="wr-small"><td>Wette</td><td>Vorab</td><td>Live</td><td>Tief / Hoch</td><td>Änderung</td><td>Statistik</td><td>Value</td></tr>' + rows + '</table>'
+                '<tr class="wr-small"><td>Wette</td><td>Vorab</td><td>Live</td><td>Tief / Hoch</td><td>Statistik</td><td>Passt?</td><td>Value</td></tr>' + rows + '</table>'
+                + fit_summary(fits, who, r["minute"])
                 + "".join(f'<p style="margin:6px 0">{H(t)}</p>' for t in tips)
                 + f'<p class="wr-small" style="margin:6px 0 0">Vorab = letzter Stand vor Anpfiff ({H(src) or "keine Daten"}) · '
                   'Tief/Hoch = niedrigste (rot) und höchste (grün) Quote: vorab über alle Buchmacher (v) und live, seit die App das Spiel abfragt (mit Minute) · '
+                  'Passt? = Statistik vs. Markt-Chance (Live-Quote ohne Marge): ✅ bis 5 Punkte Unterschied, 📈 Statistik sieht mehr (Value-Chance), 📉 Markt sieht mehr (Vorsicht) · '
                   'Value = Statistik-Chance × Live-Quote − 1 · '
                   'Eine stark gestiegene Quote ist nur dann gut, wenn die Statistik sie auch hergibt.</p></div>', unsafe_allow_html=True)
 
