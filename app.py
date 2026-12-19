@@ -2734,18 +2734,19 @@ def update_range(fid, key, q, minute=None):
     st_[key] = (lo, hi)
 
 
-def fit_summary(fits, who, minute):
+def fit_summary(fits, who, minute, win=None):
     """Kurzes Urteil: wo passen Statistik und Quote zusammen – und wo ist sogar Value?"""
     if not fits:
         return ""
-    in_window = MIN_FROM <= minute <= MIN_TO
+    lo_w, hi_w = win or (MIN_FROM, MIN_TO)
+    in_window = lo_w <= minute <= hi_w
     best = [f for f in fits if 3 <= f[1] <= 15 and Q_MIN <= f[3] <= Q_MAX and (f[4] or 0) >= VALUE_MIN]
     agree = [f for f in fits if abs(f[1]) <= 5 and f[2] >= 0.55 and Q_MIN <= f[3] <= Q_MAX]
     clash = [f for f in fits if f[1] <= -10]
     out = []
     for k, d, p, q, v in sorted(best, key=lambda x: -(x[4] or 0))[:2]:
         out.append(f'🟢 <b>{H(who[k])} @ {de(q)}</b>: Statistik {de(p * 100, 0)} % sieht mehr als der Markt (+{de(d, 0)} Punkte) – Value +{de(v, 0)} %, Quote in deinem Bereich'
-                   + ("" if in_window else f" · aber Minute {minute} ist außerhalb 55–80"))
+                   + ("" if in_window else f" · aber Minute {minute} ist außerhalb {lo_w}–{hi_w}"))
     for k, d, p, q, v in sorted(agree, key=lambda x: -x[2])[:2]:
         out.append(f'✅ <b>{H(who[k])} @ {de(q)}</b>: Statistik und Quote passen ({de(p * 100, 0)} %) – richtige Richtung, aber fair bewertet, kein Extra-Vorteil')
     for k, d, p, q, v in sorted(clash, key=lambda x: x[1])[:2]:
@@ -2931,6 +2932,9 @@ def detail_body(bank):
     # 1) Vorab vs. live
     st.markdown('<div class="wr-h2">💶 Quoten: vor dem Spiel vs. jetzt</div>', unsafe_allow_html=True)
     pre_vs_live_block(r)
+    if r.get("mh"):
+        st.markdown('<div class="wr-h2">⏱️ 1. Halbzeit: vor dem Spiel vs. jetzt</div>', unsafe_allow_html=True)
+        ht_pre_vs_live_block(r)
 
     # 2) Form
     if st.toggle("📜 Letzte 5 Spiele & Direktvergleich", key=f"dt_h_{fid}"):
@@ -3287,6 +3291,141 @@ def pre_detail_page(bank):
         return
     st.session_state["pre_fid"] = f["fixture"]["id"]
     pre_analysis(f, bank, d.get("tag", ""))
+
+
+# ---------------- ⏱️ 1. Halbzeit: Vorab-Quote vs. Live-Quote ----------------
+HT_LAB = {"H1": "HZ 1 (Heim)", "HX": "HZ X", "H2": "HZ 2 (Auswärts)", "HO0.5": "HZ Über 0,5", "HU0.5": "HZ Unter 0,5",
+          "HO1.5": "HZ Über 1,5", "HU1.5": "HZ Unter 1,5"}
+
+
+def _ht_key(plain, val, hcap):
+    v = norm(val)
+    if plain == "Match Winner":
+        return {"home": "H1", "1": "H1", "draw": "HX", "x": "HX", "away": "H2", "2": "H2"}.get(v)
+    if plain == "Over/Under":
+        m_ = re.match(r"(over|under)\s*([\d.]+)?", v)
+        if not m_:
+            return None
+        line = fnum(m_.group(2)) if m_.group(2) else fnum(hcap)
+        if line in (0.5, 1.5):
+            return ("HO" if m_.group(1) == "over" else "HU") + ("0.5" if line == 0.5 else "1.5")
+    return None
+
+
+def pick_pre_ht(books):
+    import statistics
+    per, pin = {}, {}
+    for bk in books or []:
+        is_pin = "pinnacle" in norm(bk.get("name", ""))
+        for bet in bk.get("bets", []):
+            name = bet.get("name", "")
+            if not is_ht(name):
+                continue
+            plain = ht_plain(name)
+            for v in bet.get("values", []):
+                q = fnum(v.get("odd"))
+                k = _ht_key(plain, v.get("value", ""), v.get("handicap")) if q else None
+                if k:
+                    per.setdefault(k, []).append(q)
+                    if is_pin:
+                        pin[k] = q
+    out = {k: statistics.median(v) for k, v in per.items()}
+    out.update(pin)
+    return out, ("Pinnacle" if pin else (f"Schnitt von Buchmachern" if per else ""))
+
+
+def pick_live_ht(od):
+    out = {}
+    for bet in (od[0].get("odds", []) if od else []):
+        name = bet.get("name", "")
+        if not is_ht(name):
+            continue
+        plain = ht_plain(name)
+        for v in bet.get("values", []):
+            if v.get("suspended"):
+                continue
+            q = fnum(v.get("odd"))
+            k = _ht_key(plain, v.get("value", ""), v.get("handicap")) if q else None
+            if k and k not in out:
+                out[k] = q
+    return out
+
+
+def ht_pre_vs_live_block(r):
+    f, mh = r["f"], r["mh"]
+    fid, minute = r["fid"], r["minute"]
+    home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
+    try:
+        pre, src = pick_pre_ht(prematch_odds(fid))
+    except Exception:
+        pre, src = {}, ""
+    try:
+        lv = pick_live_ht(live_odds(fid))
+    except Exception:
+        lv = {}
+    if not pre and not lv:
+        st.markdown('<div class="wr-status bad">Für die 1. Halbzeit gibt es bei diesem Spiel keine Quoten.</div>', unsafe_allow_html=True)
+        return
+    pm = {"H1": mh["o"]["pH"], "HX": mh["o"]["pD"], "H2": mh["o"]["pA"],
+          "HO0.5": p_model(mh, "Over/Under", "Over", "0.5"), "HU0.5": p_model(mh, "Over/Under", "Under", "0.5"),
+          "HO1.5": p_model(mh, "Over/Under", "Over", "1.5"), "HU1.5": p_model(mh, "Over/Under", "Under", "1.5")}
+    pmk = {}
+    for grp in (("H1", "HX", "H2"), ("HO0.5", "HU0.5"), ("HO1.5", "HU1.5")):
+        qs = {k: lv[k] for k in grp if lv.get(k)}
+        if len(qs) == len(grp):
+            s_ = sum(1 / q for q in qs.values())
+            if 0.98 < s_ < 1.35:
+                for k, q in qs.items():
+                    pmk[k] = (1 / q) / s_
+    for k, q in lv.items():
+        update_range(fid, "HZ" + k, q, minute)
+    rng = odds_range_store().get(fid, {})
+    labels = dict(HT_LAB, H1=f"HZ Sieg {home}", H2=f"HZ Sieg {away}")
+    rows, fits = "", []
+    for k in ("H1", "HX", "H2", "HO0.5", "HU0.5", "HO1.5", "HU1.5"):
+        a, b, p = pre.get(k), lv.get(k), pm.get(k)
+        if a is None and b is None:
+            continue
+        if p is not None and (p > 0.995 or p < 0.005):
+            p = None   # schon entschieden (z. B. HZ Über 0,5 nach einem Tor)
+        val = (p * b - 1) * 100 if p is not None and b else None
+        out_plan = b is not None and not (Q_HIDE <= b <= 2.2)
+        col = ("var(--mut)" if out_plan else "var(--good)" if val is not None and val >= VALUE_MIN
+               else "var(--bad)" if val is not None and val < 0 else "inherit")
+        ch = (b / a - 1) * 100 if a and b else None
+        ch_txt = (("▲ +" if ch > 0 else "▼ ") + de(ch, 0) + " %") if ch is not None and abs(ch) >= 1 else ""
+        mm = ""
+        if "HZ" + k in rng:
+            (lo_, lm), (hi_, hm) = rng["HZ" + k]
+            mm = f'Tief <b style="color:var(--bad)">{de(lo_)}</b> {lm}\' · Hoch <b style="color:var(--good)">{de(hi_)}</b> {hm}\''
+        ptxt = ""
+        if p is not None and k in pmk:
+            d = (p - pmk[k]) * 100
+            fits.append((k, d, p, b, val))
+            ptxt = (f'<span style="color:var(--good)">✅ passt</span>' if abs(d) <= 5 else
+                    f'<span style="color:var(--h)">📈 Statistik +{de(d, 0)}</span>' if d > 5 else
+                    f'<span style="color:var(--bad)">📉 Markt +{de(-d, 0)}</span>') + f' (Markt {de(pmk[k] * 100, 0)} %)'
+        val_txt = (("+" if val >= 0 else "") + de(val, 0) + " %") if val is not None else "–"
+        rows += ('<div style="padding:8px 0;border-top:1px solid var(--line)">'
+                 f'<div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline">'
+                 f'<b>{H(labels[k])}</b><span style="white-space:nowrap"><b style="font-size:1.15rem">{de(b) if b else "–"}</b>'
+                 f'<span class="wr-small"> live</span> · Value <b style="color:{col}">{val_txt}</b></span></div>'
+                 f'<div class="wr-small">Vorab {de(a) if a else "–"}' + (f' → {ch_txt}' if ch_txt else "") + (f' · {mm}' if mm else "") + '</div>'
+                 f'<div class="wr-small">Statistik <b>{de(p * 100, 0) + " %" if p is not None else "entschieden"}</b>' + (f' · {ptxt}' if ptxt else "") +
+                 (' · <i>Quote außerhalb deines Plans</i>' if out_plan else "") + '</div></div>')
+    who = dict(labels)
+    if 20 <= minute <= 41:
+        regel = "🟢 1.-HZ-Fenster offen (Minute 20–41)"
+    elif minute >= 42:
+        regel = "🔴 Ab Minute 42 keine 1.-HZ-Wette mehr"
+    else:
+        regel = f"🟡 1.-HZ-Wetten erst ab Minute 20 (noch {20 - minute} Min.)"
+    st.markdown('<div class="wr-card" style="margin-top:-6px">'
+                f'<b>Tor bis zur Pause: {de((1 - mh["p0"]) * 100, 0)} %</b> · <span class="wr-small">{H(regel)}</span>'
+                f'<div style="margin-top:6px">{rows}</div>'
+                + fit_summary(fits, who, minute, (20, 41))
+                + f'<p class="wr-small" style="margin:6px 0 0">Vorab = letzter Stand vor Anpfiff ({H(src) or "keine Daten"}) · Statistik = Chance bis zur Pause laut Live-Daten · '
+                  'Value grau = Quote außerhalb 1,35–2,20.</p></div>', unsafe_allow_html=True)
 
 
 ui()
