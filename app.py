@@ -813,9 +813,11 @@ def ui():
         pre_detail_page(bank)
         return
 
-    tab_live, tab_pre = st.tabs(["🔴 Live", "📅 Vor dem Spiel"])
+    tab_live, tab_fit, tab_pre = st.tabs(["🔴 Live", "✅ Passt", "📅 Vor dem Spiel"])
     with tab_live:
         overview_tab(bank)
+    with tab_fit:
+        fit_tab(bank)
     with tab_pre:
         pre_overview_tab(bank)
 
@@ -3426,6 +3428,173 @@ def ht_pre_vs_live_block(r):
                 + fit_summary(fits, who, minute, (20, 41))
                 + f'<p class="wr-small" style="margin:6px 0 0">Vorab = letzter Stand vor Anpfiff ({H(src) or "keine Daten"}) · Statistik = Chance bis zur Pause laut Live-Daten · '
                   'Value grau = Quote außerhalb 1,35–2,20.</p></div>', unsafe_allow_html=True)
+
+
+# ---------------- ✅ Passt: Statistik und Quote einig – Tor kommt / kein Tor mehr ----------------
+def goal_line_odds(od, goals_now):
+    """Über/Unter (Stand + 0,5) live: Quote auf 'noch ein Tor' und 'kein Tor mehr'."""
+    want = goals_now + 0.5
+    for bet in (od[0].get("odds", []) if od else []):
+        name = norm(bet.get("name", ""))
+        if not re.search(r"^(over/under line|over/under|match goals|goals over/under)$", name):
+            continue
+        ov = un = None
+        for v in bet.get("values", []):
+            if v.get("suspended"):
+                continue
+            val, q = norm(v.get("value", "")), fnum(v.get("odd"))
+            m_ = re.match(r"(over|under)\s*([\d.]+)?", val)
+            if not m_ or not q:
+                continue
+            line = fnum(m_.group(2)) if m_.group(2) else fnum(v.get("handicap"))
+            if line == want:
+                if m_.group(1) == "over":
+                    ov = q
+                else:
+                    un = q
+        if ov and un:
+            return ov, un
+    return None, None
+
+
+def fit_game(f):
+    r = scan_one(f)
+    if not r["has_stats"]:
+        return None
+    od = live_odds(r["fid"])
+    if not od:
+        return None
+    g = r["gh"] + r["ga"]
+    ov, un = goal_line_odds(od, g)
+    lv = pick_live_main(od, g)
+    p_mod = 1 - r["p0"]
+    p_mkt, src = None, ""
+    if ov and un:
+        s_ = 1 / ov + 1 / un
+        p_mkt, src = (1 / ov) / s_, f"Über/Unter {de(g + 0.5, 1)}"
+    elif lv.get("NG0") and lv.get("NG1") and lv.get("NG2"):
+        s_ = sum(1 / lv[k] for k in ("NG1", "NG0", "NG2"))
+        p_mkt, src = 1 - (1 / lv["NG0"]) / s_, "Nächstes Tor"
+    if p_mkt is None:
+        return None
+    d = (p_mod - p_mkt) * 100
+    r.update(ov=ov, un=un, lv=lv, p_mod=p_mod, p_mkt=p_mkt, d=d, src=src)
+    if abs(d) <= 6 and p_mod >= 0.6 and p_mkt >= 0.6:
+        r["kind"] = "tor"
+    elif abs(d) <= 6 and p_mod <= 0.4 and p_mkt <= 0.4:
+        r["kind"] = "kein"
+    else:
+        r["kind"] = "offen"
+    return r
+
+
+def fit_card(r, bank):
+    f = r["f"]
+    home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
+    g, minute = r["gh"] + r["ga"], r["minute"]
+    tor = r["kind"] == "tor"
+    p = r["p_mod"] if tor else 1 - r["p_mod"]
+    pm = r["p_mkt"] if tor else 1 - r["p_mkt"]
+    q = r["ov"] if tor else r["un"]
+    bet = f'Über {de(g + 0.5, 1)} (noch ein Tor)' if tor else f'Unter {de(g + 0.5, 1)} (kein Tor mehr)'
+    if q is None and not tor and r["lv"].get("NG0"):
+        q, bet = r["lv"]["NG0"], "Nächstes Tor: Kein Tor"
+    val = (p * q - 1) * 100 if q else None
+    in_plan = q is not None and Q_MIN <= q <= Q_MAX
+    in_win = MIN_FROM <= minute <= MIN_TO
+    ok = in_plan and in_win and val is not None
+    lvl = "go" if ok and val >= VALUE_MIN else "small" if ok and val >= 0 else "no"
+    tag = "⚽ Tor kommt" if tor else "🧊 Kein Tor mehr"
+    extra = ""
+    if tor:
+        lam = r["m"]["lam"] or 1
+        nh, na = r["nh"] / max(r["p1"], 1e-6), r["na"] / max(r["p1"], 1e-6)
+        fav = home if nh >= na else away
+        extra = f'<div class="wr-small">Wenn ein Tor fällt, eher durch <b>{H(fav)}</b> ({de(max(nh, na) * 100, 0)} %)</div>'
+    why = []
+    why.append(f"Statistik {de(p * 100, 0)} % · Buchmacher {de(pm * 100, 0)} % → Unterschied {de(abs(r['d']), 0)} Punkte (✅ passt)")
+    if q:
+        why.append(f"Mindestquote {de(1.05 / p)} · Value {'+' if (val or 0) >= 0 else ''}{de(val or 0, 0)} %")
+    if not in_win:
+        why.append(f"Minute {minute}: außerhalb 55–80" + (" – ab 85 nicht mehr setzen" if minute >= MIN_STOP else ""))
+    if q and not in_plan:
+        why.append("Quote außerhalb 1,40–1,75")
+    if val is not None and val < 0:
+        why.append("Richtung stimmt, aber die Quote ist fair bis knapp – die Marge frisst den Vorteil. Nur setzen, wenn deine Quote über der Mindestquote liegt.")
+    stake = de(bank_stake(lvl, bank)) + " €" if lvl != "no" else "–"
+    li = "".join(f'<li class="{"g" if k == 0 else "y"}">{H(x)}</li>' for k, x in enumerate(why))
+    return (f'<div class="wr-tip {lvl}"><h4><span class="wr-amp {lvl}">{tag}</span>{H(home)} <b>{r["gh"]}:{r["ga"]}</b> {H(away)} · {minute}\'</h4>'
+            f'<div class="wr-q">{de(q) if q else "–"}<small>{H(bet)}</small></div>'
+            '<div class="wr-chips">'
+            f'<div><span>Statistik</span><b>{de(p * 100, 0)} %</b></div>'
+            f'<div><span>Buchmacher</span><b>{de(pm * 100, 0)} %</b></div>'
+            f'<div><span>Einsatz</span><b>{stake}</b></div></div>'
+            + extra + f'<ul>{li}</ul></div>')
+
+
+def fit_body(bank):
+    try:
+        fx = live_fixtures()
+    except Exception as e:
+        st.error(f"Live-Spiele konnten nicht geladen werden: {e}")
+        return
+    alle = st.session_state.get("fit_alle", False)
+    fen = st.session_state.get("fit_fenster", "Minute 55–80")
+    lo, hi = (MIN_FROM, MIN_TO) if fen.startswith("Minute 55") else (0, 130)
+    cand = [f for f in fx if (alle or f["league"].get("id") in TOP_LIGEN) and lo <= int(f["fixture"]["status"].get("elapsed") or 0) <= hi
+            and f["fixture"]["status"].get("short") not in ("HT", "BT", "P")]
+    cand = sorted(cand, key=lambda f: f["league"].get("id") not in TOP_LIGEN)[:20]
+    if not cand:
+        st.markdown(f'<div class="wr-card"><b>Gerade kein passendes Live-Spiel</b> ({len(fx)} weltweit live).'
+                    '<p class="wr-small">„Alle Ligen“ oder „Alle Minuten“ wählen.</p></div>', unsafe_allow_html=True)
+        return
+    res = []
+    with st.spinner(f"Vergleiche Statistik und Quote in {len(cand)} Spielen …"):
+        for f in cand:
+            try:
+                g = fit_game(f)
+                if g:
+                    res.append(g)
+            except Exception:
+                pass
+    flt = st.session_state.get("fit_filter", "Beides")
+    tor = sorted([r for r in res if r["kind"] == "tor"], key=lambda r: -min(r["p_mod"], r["p_mkt"]))
+    kein = sorted([r for r in res if r["kind"] == "kein"], key=lambda r: max(r["p_mod"], r["p_mkt"]))
+    st.markdown(f'<p class="wr-small">{len(cand)} Spiele geprüft · {len(res)} mit Statistik & Quote · ca. {2 * len(cand)} Abfragen · '
+                f'übrig: {H(st.session_state.get("af_left", "?"))}</p>', unsafe_allow_html=True)
+    if flt in ("Beides", "⚽ Tor kommt"):
+        st.markdown(f'<div class="wr-h2">⚽ Tor kommt – Statistik & Quote einig ({len(tor)})</div>'
+                    + ("".join(fit_card(r, bank) for r in tor) if tor else '<div class="wr-status bad">Gerade kein Spiel, in dem beide klar ein Tor erwarten.</div>'),
+                    unsafe_allow_html=True)
+    if flt in ("Beides", "🧊 Kein Tor mehr"):
+        st.markdown(f'<div class="wr-h2">🧊 Kein Tor mehr – Statistik & Quote einig ({len(kein)})</div>'
+                    + ("".join(fit_card(r, bank) for r in kein) if kein else '<div class="wr-status bad">Gerade kein Spiel, in dem beide klar kein Tor mehr erwarten.</div>'),
+                    unsafe_allow_html=True)
+    rest = [r for r in res if r["kind"] == "offen"]
+    if rest:
+        with st.expander(f"Nicht einig oder unklar ({len(rest)})"):
+            st.markdown("".join(
+                f'<p style="margin:6px 0">{r["minute"]}\' {H(r["f"]["teams"]["home"]["name"])} {r["gh"]}:{r["ga"]} {H(r["f"]["teams"]["away"]["name"])}<br>'
+                f'<span class="wr-small">Noch ein Tor: Statistik {de(r["p_mod"] * 100, 0)} % · Buchmacher {de(r["p_mkt"] * 100, 0)} % '
+                f'({"einig, aber nicht klar" if abs(r["d"]) <= 6 else "Unterschied " + de(abs(r["d"]), 0) + " Punkte"})</span></p>' for r in rest),
+                unsafe_allow_html=True)
+    st.markdown('<p class="wr-small">„Passt“ = Statistik und Buchmacher liegen höchstens 6 Punkte auseinander und beide sind klar (ab 60 %). '
+                'Das ist die sicherere Richtung – Value gibt es meist nur wenig. Quote vor dem Setzen in deiner App prüfen. Wetten ab 18.</p>', unsafe_allow_html=True)
+
+
+def fit_tab(bank):
+    c1, c2 = st.columns(2)
+    with c1:
+        st.toggle("Alle Ligen", value=False, key="fit_alle")
+    with c2:
+        auto = st.toggle("Auto alle 3 Min.", value=True, key="fit_auto")
+    st.radio("Zeitfenster", ["Minute 55–80 (deine Regel)", "Alle Minuten"], horizontal=True, key="fit_fenster")
+    st.radio("Anzeigen", ["Beides", "⚽ Tor kommt", "🧊 Kein Tor mehr"], horizontal=True, key="fit_filter")
+    frag = getattr(st, "fragment", None)
+    if auto and frag:
+        frag(run_every=180)(fit_body)(bank)
+    elif st.button("✅ Jetzt prüfen", type="primary", use_container_width=True, key="fit_btn"):
+        fit_body(bank)
 
 
 ui()
