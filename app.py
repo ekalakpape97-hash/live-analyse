@@ -2162,7 +2162,7 @@ def ov_card(r):
             + (f'<div>🎯 {fuer}</div>' if fuer else "")
             + f'<div class="wr-bar" style="margin-top:8px"><i style="width:{nh * 100:.1f}%;background:var(--h)"></i><i style="width:{r["p0"] * 100:.1f}%;background:var(--line)"></i><i style="width:{na * 100:.1f}%;background:var(--a)"></i></div>'
             f'<div class="wr-small">{H(xg)}Torschüsse {sot("home")}:{sot("away")} · Tempo {de(m["tempo"])}×{H(mo)}</div>'
-            + pressure_html(r) + flow_svg(r) + '</div>')
+            + pressure_html(r) + chances_defense_html(r) + flow_svg(r) + '</div>')
 
 
 OV_MAX_STATS = 30   # so viele Spiele bekommen Statistik (1 Abfrage pro Spiel und Aktualisierung)
@@ -3662,6 +3662,56 @@ def pressure_html(r):
         trend = "steigt" if rec_level > lvl * 1.15 else "fällt" if rec_level < lvl * 0.85 else "gleich"
         inten += f' · zuletzt <b>{word(rec_level)}</b> ({de(rec_level, 1)}×, {trend})'
     return f'<div style="margin-top:8px"><div class="wr-small">{inten}</div>{out}</div>'
+
+
+def chances_defense_html(r):
+    """Wer hat die gefährlicheren Chancen, wer verteidigt besser (Chancen-Qualität, Strafraum, Torwart)?"""
+    f, S, minute = r["f"], r["S"], r["minute"]
+    if minute < 10:
+        return ""
+    home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
+    g = lambda side, k: float(S[side].get(k) or 0)
+    t = {}
+    for side in ("home", "away"):
+        shots, sot, box = g(side, "Total Shots"), g(side, "Shots on Goal"), g(side, "Shots insidebox")
+        xg = S[side].get("expected_goals")
+        danger = (xg if xg is not None else 0.11 * sot + 0.04 * box) + 0.06 * sot + 0.02 * box
+        t[side] = {"shots": shots, "sot": sot, "box": box, "xg": xg, "danger": danger, "saves": g(side, "Goalkeeper Saves")}
+    if t["home"]["shots"] + t["away"]["shots"] < 3:
+        return ""
+    gh, ga = r["gh"], r["ga"]
+    conceded = {"home": ga, "away": gh}
+    def def_score(side):
+        opp = t["away" if side == "home" else "home"]
+        xgps = (opp["xg"] / opp["shots"]) if (opp["xg"] is not None and opp["shots"]) else (0.1 if opp["shots"] else 0.0)
+        box_share = opp["box"] / opp["shots"] if opp["shots"] else 0.0
+        faced = t[side]["saves"] + conceded[side]
+        save_rate = t[side]["saves"] / faced if faced else 1.0
+        per90 = opp["danger"] / minute * 90
+        return (0.35 * max(0, 1 - xgps / 0.25) + 0.2 * (1 - box_share) + 0.2 * save_rate + 0.25 * max(0, 1 - per90 / 3.0)), xgps, save_rate, faced
+    def bar(label, h, a, good_txt):
+        sh = h / (h + a) if h + a > 0 else 0.5
+        who = home if sh >= 0.5 else away
+        word = ("klar" if max(sh, 1 - sh) >= 0.65 else "etwas" if max(sh, 1 - sh) >= 0.55 else None)
+        txt = f"<b>{H(who)}</b> {word} {good_txt}" if word else "ausgeglichen"
+        return (f'<div style="margin-top:6px"><div class="wr-small" style="display:flex;justify-content:space-between">'
+                f'<span>{label}: {txt}</span><span><b style="color:#2E9E5B">{de(sh * 100, 0)} %</b> : <b style="color:#4361EE">{de((1 - sh) * 100, 0)} %</b></span></div>'
+                f'<div class="wr-bar" style="margin-top:3px"><i style="width:{sh * 100:.1f}%;background:#2E9E5B"></i><i style="width:{(1 - sh) * 100:.1f}%;background:#4361EE"></i></div></div>')
+    out = bar("🎯 Große Chancen", t["home"]["danger"], t["away"]["danger"], "gefährlicher")
+    dh, xh, sh_, fh = def_score("home")
+    da, xa, sa_, fa = def_score("away")
+    out += bar("🛡️ Abwehr", dh, da, "stabiler")
+    def line(side, name):
+        x = t[side]
+        q = f'xG {de(x["xg"])} aus {int(x["shots"])} Schüssen ({de(x["xg"] / x["shots"], 2)} pro Schuss)' if (x["xg"] is not None and x["shots"]) else f'{int(x["shots"])} Schüsse'
+        return f'{H(name)}: {q}, {int(x["box"])} im Strafraum, {int(x["sot"])} aufs Tor'
+    gk = []
+    for side, name, faced in (("home", home, fh), ("away", away, fa)):
+        if faced:
+            gk.append(f'Torwart {H(name)}: {int(t[side]["saves"])} von {int(faced)} gehalten')
+    return ('<div style="margin-top:8px">' + out +
+            f'<div class="wr-small" style="margin-top:4px">{line("home", home)}<br>{line("away", away)}'
+            + (f'<br>{" · ".join(gk)}' if gk else "") + '</div></div>')
 
 
 def flow_svg(r):
