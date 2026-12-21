@@ -2162,7 +2162,7 @@ def ov_card(r):
             + (f'<div>🎯 {fuer}</div>' if fuer else "")
             + f'<div class="wr-bar" style="margin-top:8px"><i style="width:{nh * 100:.1f}%;background:var(--h)"></i><i style="width:{r["p0"] * 100:.1f}%;background:var(--line)"></i><i style="width:{na * 100:.1f}%;background:var(--a)"></i></div>'
             f'<div class="wr-small">{H(xg)}Torschüsse {sot("home")}:{sot("away")} · Tempo {de(m["tempo"])}×{H(mo)}</div>'
-            + flow_svg(r) + '</div>')
+            + pressure_html(r) + flow_svg(r) + '</div>')
 
 
 OV_MAX_STATS = 30   # so viele Spiele bekommen Statistik (1 Abfrage pro Spiel und Aktualisierung)
@@ -3620,6 +3620,48 @@ def flow_series(fid):
         da = {k: max(0, (sb["away"][k] or 0) - (sa["away"][k] or 0)) for k in sb["away"]}
         out.append((ma, mb, (_intensity(dh) - _intensity(da)) / (mb - ma), False))
     return out
+
+
+TYP_INT90 = 59.0   # typische Intensität pro 90 Min. (Schüsse, Schüsse aufs Tor, Strafraum, Ecken, xG gewichtet)
+
+
+def pressure_html(r):
+    """Wer macht wie viel Druck – gesamt und in den letzten Minuten – und wie intensiv ist das Spiel?"""
+    f, fid, minute = r["f"], r["fid"], r["minute"]
+    home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
+    snap = _snap(r["S"])
+    ih, ia = _intensity({k: (v or 0) for k, v in snap["home"].items()}), _intensity({k: (v or 0) for k, v in snap["away"].items()})
+    if ih + ia <= 0 or minute < 5:
+        return ""
+    def bar(label, h, a):
+        sh = h / (h + a) if h + a > 0 else 0.5
+        who = home if sh >= 0.5 else away
+        word = ("klar mehr Druck" if max(sh, 1 - sh) >= 0.65 else "etwas mehr Druck" if max(sh, 1 - sh) >= 0.55 else None)
+        txt = f"<b>{H(who)}</b> macht {word}" if word else "ausgeglichen"
+        return (f'<div style="margin-top:6px"><div class="wr-small" style="display:flex;justify-content:space-between">'
+                f'<span>{label}: {txt}</span><span><b style="color:#2E9E5B">{de(sh * 100, 0)} %</b> : <b style="color:#4361EE">{de((1 - sh) * 100, 0)} %</b></span></div>'
+                f'<div class="wr-bar" style="margin-top:3px"><i style="width:{sh * 100:.1f}%;background:#2E9E5B"></i><i style="width:{(1 - sh) * 100:.1f}%;background:#4361EE"></i></div></div>')
+    out = bar("Druck gesamt", ih, ia)
+    hist = sorted(snap_store().get(fid, []), key=lambda h_: h_[0])
+    old = [h_ for h_ in hist if 6 <= minute - h_[0] <= 20]
+    rec_level = None
+    if old:
+        m0, s0 = old[0]
+        dh = {k: max(0, (snap["home"][k] or 0) - (s0["home"][k] or 0)) for k in snap["home"]}
+        da = {k: max(0, (snap["away"][k] or 0) - (s0["away"][k] or 0)) for k in snap["away"]}
+        rh, ra = _intensity(dh), _intensity(da)
+        win = minute - m0
+        if rh + ra > 0:
+            out += bar(f"Letzte {win} Min.", rh, ra)
+        rec_level = (rh + ra) / win * 90 / TYP_INT90
+    lvl = (ih + ia) / minute * 90 / TYP_INT90
+    def word(x):
+        return ("🔥 sehr hoch" if x >= 1.3 else "⚡ hoch" if x >= 1.08 else "➖ normal" if x >= 0.8 else "🧊 niedrig")
+    inten = f'Druck im Spiel: <b>{word(lvl)}</b> ({de(lvl, 1)}× normal)'
+    if rec_level is not None:
+        trend = "steigt" if rec_level > lvl * 1.15 else "fällt" if rec_level < lvl * 0.85 else "gleich"
+        inten += f' · zuletzt <b>{word(rec_level)}</b> ({de(rec_level, 1)}×, {trend})'
+    return f'<div style="margin-top:8px"><div class="wr-small">{inten}</div>{out}</div>'
 
 
 def flow_svg(r):
