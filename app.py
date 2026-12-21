@@ -198,7 +198,7 @@ def record_snap(fid, minute, S):
     hist = snap_store().setdefault(fid, [])
     if not hist or hist[-1][0] != minute:
         hist.append((minute, _snap(S)))
-        del hist[:-40]
+        del hist[:-90]
 
 
 def stat_map(stats_resp, home_id):
@@ -2161,7 +2161,8 @@ def ov_card(r):
             + f'<div>💪 {besser}</div>'
             + (f'<div>🎯 {fuer}</div>' if fuer else "")
             + f'<div class="wr-bar" style="margin-top:8px"><i style="width:{nh * 100:.1f}%;background:var(--h)"></i><i style="width:{r["p0"] * 100:.1f}%;background:var(--line)"></i><i style="width:{na * 100:.1f}%;background:var(--a)"></i></div>'
-            f'<div class="wr-small">{H(xg)}Torschüsse {sot("home")}:{sot("away")} · Tempo {de(m["tempo"])}×{H(mo)}</div></div>')
+            f'<div class="wr-small">{H(xg)}Torschüsse {sot("home")}:{sot("away")} · Tempo {de(m["tempo"])}×{H(mo)}</div>'
+            + flow_svg(r) + '</div>')
 
 
 OV_MAX_STATS = 30   # so viele Spiele bekommen Statistik (1 Abfrage pro Spiel und Aktualisierung)
@@ -3595,6 +3596,79 @@ def fit_tab(bank):
         frag(run_every=180)(fit_body)(bank)
     elif st.button("✅ Jetzt prüfen", type="primary", use_container_width=True, key="fit_btn"):
         fit_body(bank)
+
+
+# ---------------- 📈 Spielverlauf (eigene Druck-Kurve aus der Live-Statistik) ----------------
+def _intensity(d):
+    xg = d.get("xg") or 0
+    return 1.0 * d.get("shots", 0) + 1.5 * d.get("sot", 0) + 0.5 * d.get("box", 0) + 0.4 * d.get("cor", 0) + 4.0 * xg
+
+
+def flow_series(fid):
+    """[(von, bis, wert, geschätzt)] – wert > 0 = Heim drückt, < 0 = Gast drückt."""
+    hist = sorted(snap_store().get(fid, []), key=lambda h: h[0])
+    out = []
+    if not hist:
+        return out
+    m0, s0 = hist[0]
+    if m0 >= 3:   # alles vor dem ersten Abruf: nur Durchschnitt bekannt
+        out.append((0, m0, (_intensity(s0["home"]) - _intensity(s0["away"])) / m0, True))
+    for (ma, sa), (mb, sb) in zip(hist, hist[1:]):
+        if mb <= ma:
+            continue
+        dh = {k: max(0, (sb["home"][k] or 0) - (sa["home"][k] or 0)) for k in sb["home"]}
+        da = {k: max(0, (sb["away"][k] or 0) - (sa["away"][k] or 0)) for k in sb["away"]}
+        out.append((ma, mb, (_intensity(dh) - _intensity(da)) / (mb - ma), False))
+    return out
+
+
+def flow_svg(r):
+    f = r["f"]
+    fid, minute = r["fid"], r["minute"]
+    ser = flow_series(fid)
+    W, Hh, mid = 300, 64, 32
+    end = max(95, minute + 2)
+    x = lambda mn: mn / end * W
+    scale = max([abs(v) for _, _, v, _ in ser] + [0.15])
+    bars = ""
+    for a, b, v, est in ser:
+        h = min(abs(v) / scale, 1) * (mid - 6)
+        if h < 0.5:
+            continue
+        col = "#2E9E5B" if v > 0 else "#4361EE"
+        y = mid - h if v > 0 else mid
+        bars += (f'<rect x="{x(a):.1f}" y="{y:.1f}" width="{max(x(b) - x(a) - 0.6, 0.8):.1f}" height="{h:.1f}" '
+                 f'fill="{col}" opacity="{0.35 if est else 0.85}"/>')
+    hid = f["teams"]["home"]["id"]
+    marks = ""
+    for e in f.get("events") or []:
+        t = e.get("type")
+        if t not in ("Goal", "Card"):
+            continue
+        if t == "Card" and "red" not in norm(e.get("detail", "")):
+            continue
+        if t == "Goal" and "missed" in norm(e.get("detail", "")):
+            continue
+        mn = ((e.get("time") or {}).get("elapsed") or 0) + 0
+        home_ev = (e.get("team") or {}).get("id") == hid
+        y = 7 if home_ev else Hh - 3
+        sym = "⚽" if t == "Goal" else "🟥"
+        marks += f'<text x="{x(mn):.1f}" y="{y}" font-size="9" text-anchor="middle">{sym}</text>'
+    gap = f'<rect x="{x(minute):.1f}" y="0" width="{max(W - x(minute), 0):.1f}" height="{Hh}" fill="#00000010"/>'
+    svg = (f'<svg viewBox="0 0 {W} {Hh}" width="100%" height="{Hh}" preserveAspectRatio="none" style="display:block">'
+           f'<rect x="0" y="0" width="{W}" height="{mid}" fill="#2E9E5B14"/><rect x="0" y="{mid}" width="{W}" height="{mid}" fill="#4361EE14"/>'
+           f'{bars}{gap}'
+           f'<line x1="{x(45):.1f}" y1="2" x2="{x(45):.1f}" y2="{Hh - 2}" stroke="#ffffff" stroke-width="2"/>'
+           f'<line x1="0" y1="{mid}" x2="{W}" y2="{mid}" stroke="#00000030" stroke-width="0.6"/>'
+           f'<line x1="{x(minute):.1f}" y1="0" x2="{x(minute):.1f}" y2="{Hh}" stroke="#C2412D" stroke-width="1.4"/>'
+           f'{marks}</svg>')
+    known = [s_ for s_ in ser if not s_[3]]
+    note = ("noch wenig Messpunkte – helle Balken = Durchschnitt vor dem ersten Abruf" if len(known) < 3
+            else f"{len(known)} Messpunkte")
+    home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
+    return (f'<div style="margin-top:8px"><div class="wr-small" style="display:flex;justify-content:space-between">'
+            f'<span style="color:#2E9E5B">▲ {H(home)}</span><b>Spielverlauf</b><span style="color:#4361EE">▼ {H(away)}</span></div>'
+            f'{svg}<div class="wr-small">{H(note)}</div></div>')
 
 
 ui()
