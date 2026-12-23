@@ -556,6 +556,21 @@ CSS = """
 .stApp{background:var(--bg)}
 html,body,.stApp,p,li,label,input,button{font-family:"Barlow","Segoe UI",system-ui,sans-serif!important}
 .block-container{max-width:720px;padding-top:1.2rem}
+header[data-testid="stHeader"],[data-testid="stToolbar"],#MainMenu,footer{display:none!important}
+.lg-hero{margin:4vh auto 0;max-width:440px;background:linear-gradient(160deg,#1B1410 0%,#2E1D12 55%,#5A2A10 100%);border-radius:22px;
+ padding:28px 24px 22px;color:#F6EEE6;box-shadow:0 18px 40px rgba(34,26,20,.28);position:relative;overflow:hidden}
+.lg-hero:after{content:"";position:absolute;right:-60px;top:-60px;width:220px;height:220px;border-radius:50%;
+ background:radial-gradient(circle,rgba(255,170,90,.35),rgba(255,170,90,0) 70%)}
+.lg-badge{width:56px;height:56px;border-radius:16px;background:#B4501A;display:grid;place-items:center;box-shadow:0 6px 16px rgba(180,80,26,.45)}
+.lg-title{font-family:var(--d);font-weight:700;font-size:2.5rem;line-height:1;margin:16px 0 6px;letter-spacing:.01em}
+.lg-sub{color:#D9C9BA;font-size:1rem;line-height:1.45;margin:0}
+.lg-feat{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
+.lg-feat span{font-size:.8rem;font-weight:600;padding:6px 10px;border-radius:999px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.14);color:#F6EEE6}
+.lg-form-title{font-family:var(--d);font-weight:700;font-size:1.35rem;color:var(--ink);margin:22px auto 2px;max-width:440px}
+.lg-hint{max-width:440px;margin:10px auto 0;text-align:center;color:var(--mut);font-size:.8rem}
+div[data-testid="stForm"]{max-width:440px;margin:0 auto;background:var(--card);border:1px solid var(--line)!important;border-radius:16px;padding:18px 18px 10px}
+div[data-testid="stForm"] .stButton>button,div[data-testid="stFormSubmitButton"]>button{background:var(--acc)!important;border-color:var(--acc)!important;color:#fff!important;
+ font-weight:700;font-size:1.05rem;min-height:50px;border-radius:12px;width:100%}
 .wr-title{font-family:var(--d);font-weight:700;font-size:2.4rem;line-height:1.05;margin:.2rem 0 .1rem;color:var(--ink)}
 .wr-lead{color:var(--mut);margin:0 0 .8rem;font-size:.95rem}
 .stButton>button[kind="primary"]{background:var(--acc)!important;border-color:var(--acc)!important;color:#fff!important;font-weight:700;font-size:1.05rem;min-height:48px;border-radius:8px}
@@ -781,17 +796,38 @@ def stat_block(tips, bank, sicher, title="📊 Statistik-Tipps (ohne Quoten)"):
             st.markdown("".join(stat_card(t, 0, bank) for t in rest), unsafe_allow_html=True)
 
 
-def ui():
-    st.markdown(CSS, unsafe_allow_html=True)
-    st.markdown('<div class="wr-title">⚽ Live-Analyse</div><p class="wr-lead">Live-Spiele, Statistik und Quoten – automatisch, mit Ampel nach deinen Regeln.</p>', unsafe_allow_html=True)
-    if PASSWORT and st.session_state.get("ok") is not True:
-        pw = st.text_input("Passwort", type="password")
+LOGO_SVG = ('<svg width="32" height="32" viewBox="0 0 32 32" fill="none"><circle cx="16" cy="16" r="13" stroke="#fff" stroke-width="2.4"/>'
+            '<path d="M16 9.5l5.2 3.8-2 6.1h-6.4l-2-6.1z" fill="#fff"/><path d="M16 3v6.5M27.6 12.2l-6.4 1.1M23.8 26.4l-4.8-7M8.2 26.4l4.8-7M4.4 12.2l6.4 1.1" '
+            'stroke="#fff" stroke-width="2" stroke-linecap="round"/></svg>')
+
+
+def login_screen():
+    st.markdown(
+        '<div class="lg-hero">'
+        f'<div class="lg-badge">{LOGO_SVG}</div>'
+        '<div class="lg-title">Live-Analyse</div>'
+        '<p class="lg-sub">Live-Statistik, faire Quoten und Value-Check – mit Ampel nach deinen Regeln.</p>'
+        '<div class="lg-feat"><span>⚽ Fußball live</span><span>🏀 Basketball</span><span>💎 Value</span><span>📒 Wett-Tagebuch</span></div>'
+        '</div><div class="lg-form-title">Anmelden</div>', unsafe_allow_html=True)
+    with st.form("login", clear_on_submit=False):
+        pw = st.text_input("Passwort", type="password", placeholder="Dein Passwort", label_visibility="collapsed")
+        go = st.form_submit_button("Anmelden →", use_container_width=True)
+    if go:
         if pw == PASSWORT:
             st.session_state["ok"] = True
             st.rerun()
-        elif pw:
-            st.error("Falsches Passwort.")
+        st.markdown('<div class="lg-hint" style="color:var(--bad);font-weight:600">Falsches Passwort – bitte noch einmal versuchen.</div>', unsafe_allow_html=True)
+    st.markdown('<div class="lg-hint">🔒 Privater Zugang · Statistik ist keine Garantie · Wetten ab 18</div>', unsafe_allow_html=True)
+
+
+def ui():
+    st.markdown(CSS, unsafe_allow_html=True)
+    if PASSWORT and st.session_state.get("ok") is not True:
+        login_screen()
         st.stop()
+    st.markdown(f'<div style="display:flex;align-items:center;gap:12px;margin:.2rem 0 .6rem"><div class="lg-badge" style="width:44px;height:44px;border-radius:12px">{LOGO_SVG}</div>'
+                '<div><div class="wr-title" style="margin:0;font-size:2rem">Live-Analyse</div>'
+                '<div class="wr-lead" style="margin:0">Statistik · Quoten · Ampel nach deinen Regeln</div></div></div>', unsafe_allow_html=True)
     if not AF_KEY:
         st.error("APIFOOTBALL_KEY fehlt – in den Secrets eintragen.")
         st.stop()
