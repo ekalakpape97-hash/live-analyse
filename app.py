@@ -168,6 +168,47 @@ def outcome(lh, la, gh, ga):
     return {"pH": pH / z, "pD": pD / z, "pA": pA / z, "tot": [x / z for x in tot], "btts": btts / z}
 
 
+def model_from_pre(pre, minute, gh, ga):
+    """Ersatz-Modell ohne Live-Statistik: Teamstärke aus den Quoten VOR dem Spiel, hochgerechnet auf die Restzeit."""
+    if not pre or not all(pre.get(k) for k in ("1", "X", "2")):
+        return None
+    s1 = sum(1 / pre[k] for k in ("1", "X", "2"))
+    t1 = {k: (1 / pre[k]) / s1 for k in ("1", "X", "2")}
+    to = None
+    if pre.get("O2.5") and pre.get("U2.5"):
+        s2 = 1 / pre["O2.5"] + 1 / pre["U2.5"]
+        to = (1 / pre["O2.5"]) / s2
+    best, bl = None, None
+    for i in range(2, 46, 2):
+        for j in range(2, 46, 2):
+            lh, la = i / 10, j / 10
+            o = outcome(lh, la, 0, 0)
+            err = (o["pH"] - t1["1"]) ** 2 + (o["pD"] - t1["X"]) ** 2 + (o["pA"] - t1["2"]) ** 2
+            if to is not None:
+                err += (1 - sum(o["tot"][:3]) - to) ** 2
+            if best is None or err < best:
+                best, bl = err, (lh, la)
+    for i in range(int(bl[0] * 10) - 2, int(bl[0] * 10) + 3):     # Feinsuche
+        for j in range(int(bl[1] * 10) - 2, int(bl[1] * 10) + 3):
+            if i < 1 or j < 1:
+                continue
+            lh, la = i / 10, j / 10
+            o = outcome(lh, la, 0, 0)
+            err = (o["pH"] - t1["1"]) ** 2 + (o["pD"] - t1["X"]) ** 2 + (o["pA"] - t1["2"]) ** 2
+            if to is not None:
+                err += (1 - sum(o["tot"][:3]) - to) ** 2
+            if err < best:
+                best, bl = err, (lh, la)
+    minute = max(1, min(minute, 120))
+    end = 95 if minute < 90 else minute + 4
+    cum = lambda t: t + 0.3 * t * t / 90
+    frac = max(0.0, (cum(end) - cum(minute)) / cum(95))
+    lh, la = bl[0] * frac, bl[1] * frac
+    o = outcome(lh, la, gh, ga)
+    return {"lh": lh, "la": la, "lam": lh + la, "o": o, "p0": o["tot"][0], "tempo": 1.0, "share": bl[0] / sum(bl),
+            "g": gh + ga, "notes": ["ohne Live-Statistik: Stärke aus den Vorab-Quoten"], "sot": 0, "mo": None, "sicher": "niedrig", "pre_model": True}
+
+
 # ---------------- Druck der letzten Minuten (Momentum) ----------------
 @st.cache_resource
 def snap_store():
@@ -662,6 +703,7 @@ div[data-testid="stForm"] .stButton>button,div[data-testid="stFormSubmitButton"]
 .wr-tip li.r{color:var(--bad)}.wr-tip li.y{color:var(--mid)}.wr-tip li.g{color:var(--good)}
 .wr-status{border-radius:10px;padding:10px 12px;font-weight:600;margin:10px 0}
 .wr-status.bad{background:var(--badbg);color:var(--bad)}
+.wr-status.warn{background:#FBF1DC;color:#8A5A00;font-weight:500}
 .wr-stat{display:grid;grid-template-columns:3em minmax(0,1fr) 3em;gap:8px;align-items:center;margin:8px 0;font-variant-numeric:tabular-nums}
 .wr-stat .n{font-weight:700}.wr-stat .n:last-child{text-align:right}
 .wr-stat .bar{display:grid;grid-template-columns:1fr 1fr;gap:3px}.wr-stat .bar small{grid-column:1/-1;text-align:center;color:var(--mut);font-size:.8rem}
@@ -2213,7 +2255,7 @@ def ov_card(r, with_l5=False):
     head = (f'<div class="wr-game" style="font-size:1.25rem"><span class="h">{H(home)}</span> {r["gh"]}:{r["ga"]} <span class="a">{H(away)}</span></div>'
             f'<div class="wr-meta">{minute}\' · {H(f["league"]["name"])}</div>')
     if not r["has_stats"]:
-        return f'<div class="wr-card">{head}<p class="wr-small">Keine Live-Statistik für dieses Spiel.</p></div>'
+        return f'<div class="wr-card">{head}<p class="wr-small">Keine Live-Statistik für dieses Spiel – auf der Spielseite rechnet die App nur mit den Quoten vor dem Spiel (ohne Spielgeschehen).</p></div>'
     m = r["m"]
     lam = m["lam"] or 1
     sh = m["lh"] / lam if m["lam"] else 0.5          # Anteil Heim, wenn ein Tor fällt
@@ -2906,10 +2948,24 @@ def pre_vs_live_block(r):
     if not pre and not lv:
         st.markdown('<div class="wr-status bad">Für dieses Spiel gibt es weder Vorab- noch Live-Quoten bei API-Football.</div>', unsafe_allow_html=True)
         return
-    pm = {"1": p_model(m, "Match Winner", "Home", None), "X": p_model(m, "Match Winner", "Draw", None), "2": p_model(m, "Match Winner", "Away", None),
-          "O2.5": p_model(m, "Over/Under", "Over", "2.5"), "U2.5": p_model(m, "Over/Under", "Under", "2.5"),
-          "NG1": p_model(m, "Next Goal", "Home", None), "NG0": p_model(m, "Next Goal", "No Goal", None), "NG2": p_model(m, "Next Goal", "Away", None)}
-    if lv.get("NG_2WAY") and (1 - m["p0"]) > 0.01:
+    src_lab = "Statistik"
+    if not r["has_stats"]:
+        mp = model_from_pre(pre, r["minute"], r["gh"], r["ga"])
+        if mp:
+            m, src_lab = mp, "Vorab-Modell"
+            st.markdown('<div class="wr-status warn">⚠️ <b>Keine Live-Statistik</b> für dieses Spiel. Die Prozente kommen aus den '
+                        '<b>Quoten vor dem Spiel</b> (Teamstärke), hochgerechnet auf Restzeit und Spielstand. Was im Spiel passiert '
+                        '(Druck, Chancen, Verletzungen), weiß dieses Modell nicht → <b>Value nur mit Vorsicht</b>, Ampel nie grün.</div>',
+                        unsafe_allow_html=True)
+        else:
+            m, src_lab = None, None
+            st.markdown('<div class="wr-status bad">Keine Live-Statistik und keine Vorab-Quoten → die App kann hier <b>keine eigene Chance</b> '
+                        'berechnen. Nur die Quoten werden angezeigt, Value gibt es nicht.</div>', unsafe_allow_html=True)
+    pm = ({"1": p_model(m, "Match Winner", "Home", None), "X": p_model(m, "Match Winner", "Draw", None), "2": p_model(m, "Match Winner", "Away", None),
+           "O2.5": p_model(m, "Over/Under", "Over", "2.5"), "U2.5": p_model(m, "Over/Under", "Under", "2.5"),
+           "NG1": p_model(m, "Next Goal", "Home", None), "NG0": p_model(m, "Next Goal", "No Goal", None), "NG2": p_model(m, "Next Goal", "Away", None)}
+          if m else {})
+    if m and lv.get("NG_2WAY") and (1 - m["p0"]) > 0.01:
         # Buchmacher-Markt ohne „kein Tor“ (Einsatz zurück, wenn kein Tor fällt) -> Chance, WENN ein Tor fällt
         pm["NG1"], pm["NG2"], pm["NG0"] = pm["NG1"] / (1 - m["p0"]), pm["NG2"] / (1 - m["p0"]), None
     who = {"1": home, "X": "Unentschieden", "2": away, "O2.5": "Über 2,5", "U2.5": "Unter 2,5",
@@ -2966,7 +3022,7 @@ def pre_vs_live_block(r):
         if p is not None and (p > 0.995 or p < 0.005):
             val = None
         out_plan = b is not None and not (Q_HIDE <= b <= 2.2)
-        col = ("var(--mut)" if out_plan else "var(--good)" if val is not None and val >= VALUE_MIN
+        col = ("var(--mut)" if out_plan or src_lab != "Statistik" else "var(--good)" if val is not None and val >= VALUE_MIN
                else "var(--bad)" if val is not None and val < 0 else "inherit")
         if k.startswith("NG") and r["gh"] + r["ga"] > 0:
             a = None   # "erstes Tor" vorab passt nicht mehr, wenn schon Tore gefallen sind
@@ -2981,16 +3037,18 @@ def pre_vs_live_block(r):
                  f'<b>{H(labels[k])}</b><span style="white-space:nowrap"><b style="font-size:1.15rem">{de(b) if b else "–"}</b>'
                  f'<span class="wr-small"> live</span> · Value <b style="color:{col}">{val_txt}</b></span></div>'
                  f'<div class="wr-small">Vorab {de(a) if a else "–"}' + (f' → {ch_txt}' if ch_txt else "") +
-                 (f' · {mm_txt(k)}' if mm_txt(k) else "") + '</div>'
-                 f'<div class="wr-small">Statistik <b>{de(p * 100, 0) + " %" if p is not None else "–"}</b>' + (f' · {ptxt}' if ptxt else "") +
+                 (f' · {mm_txt(k)}' if mm_txt(k) else "") + '</div>' +
+                 (f'<div class="wr-small">{src_lab} <b>{de(p * 100, 0) + " %" if p is not None else "–"}</b>' + (f' · {ptxt}' if ptxt else "") if src_lab else '<div class="wr-small">keine eigene Chance') +
                  (' · <i>Quote außerhalb deines Plans</i>' if out_plan else "") + '</div></div>')
+        if src_lab != "Statistik":
+            continue
         if ch is not None and val is not None and ch >= 15 and val >= VALUE_MIN and Q_MIN <= b <= 2.2:
             tips.append(f"✅ {who[k]}: vor dem Spiel {de(a)}, jetzt {de(b)} (+{de(ch, 0)} %) – die Statistik sieht {de(p * 100, 0)} %, das ist Value von +{de(val, 0)} %.")
         elif ch is not None and ch >= 25 and (val is None or val < 0):
             tips.append(f"⚠️ {who[k]}: Quote stark gestiegen ({de(a)} → {de(b)}), aber die Live-Statistik gibt das nicht her – kein Value.")
     st.markdown('<div class="wr-card" style="margin-top:-6px"><b>Vor dem Spiel vs. jetzt live</b>'
                 '<div style="margin-top:6px">' + rows + '</div>'
-                + fit_summary(fits, who, r["minute"])
+                + (fit_summary(fits, who, r["minute"]) if src_lab == "Statistik" else "")
                 + "".join(f'<p style="margin:6px 0">{H(t)}</p>' for t in tips)
                 + f'<p class="wr-small" style="margin:6px 0 0">Vorab = letzter Stand vor Anpfiff ({H(src) or "keine Daten"}) · '
                   'Tief/Hoch = niedrigste und höchste Quote: vorab über alle Buchmacher und live, seit die App das Spiel abfragt (mit Minute) · '
