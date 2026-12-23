@@ -2206,7 +2206,7 @@ def chat_tab(bank):
 
 
 # ---------------- 🏠 Übersicht: läuft beim Öffnen automatisch ----------------
-def ov_card(r):
+def ov_card(r, with_l5=False):
     f, S = r["f"], r["S"]
     home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
     minute = r["minute"]
@@ -2270,7 +2270,7 @@ def ov_card(r):
             + (f'<div>🎯 {fuer}</div>' if fuer else "")
             + f'<div class="wr-bar" style="margin-top:8px"><i style="width:{nh * 100:.1f}%;background:var(--h)"></i><i style="width:{r["p0"] * 100:.1f}%;background:var(--line)"></i><i style="width:{na * 100:.1f}%;background:var(--a)"></i></div>'
             f'<div class="wr-small">{H(xg)}Torschüsse {sot("home")}:{sot("away")} · Tempo {de(m["tempo"])}×{H(mo)}</div>'
-            + pressure_html(r) + chances_defense_html(r) + flow_svg(r) + '</div>')
+            + threat_chart(r, with_l5) + pressure_html(r) + chances_defense_html(r) + '</div>')
 
 
 OV_MAX_STATS = 30   # so viele Spiele bekommen Statistik (1 Abfrage pro Spiel und Aktualisierung)
@@ -3057,7 +3057,7 @@ def detail_body(bank):
         return
     r = scan_one(f)
     home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
-    st.markdown(ov_card(r), unsafe_allow_html=True)
+    st.markdown(ov_card(r, with_l5=True), unsafe_allow_html=True)
 
     # 1) Vorab vs. live
     st.markdown('<div class="wr-h2">💶 Quoten: vor dem Spiel vs. jetzt</div>', unsafe_allow_html=True)
@@ -3924,6 +3924,150 @@ def flow_svg(r):
     return (f'<div style="margin-top:8px"><div class="wr-small" style="display:flex;justify-content:space-between">'
             f'<span style="color:#2E9E5B">▲ {H(home)}</span><b>Spielverlauf</b><span style="color:#4361EE">▼ {H(away)}</span></div>'
             f'{svg}<div class="wr-small">{H(note)}</div></div>')
+
+
+# ---------------- 📈 Tor-Gefahr-Kurve (pro Team, wie in Live-Apps) ----------------
+TEAM_RATE90 = 1.35   # typische Tore pro Team und Spiel
+
+
+def _p10(int_per90):
+    """Intensität eines Teams pro 90 Min. -> Chance auf ein Tor in den nächsten 10 Min."""
+    r = min(max(int_per90 / (TYP_INT90 / 2), 0), 4.5)
+    return 1 - math.exp(-TEAM_RATE90 / 90 * 10 * r)
+
+
+def _isnap(d):
+    return _intensity({k: (v or 0) for k, v in d.items()})
+
+
+def threat_series(fid):
+    """[(minute, p_heim, p_gast, geschätzt)] – Tor-Gefahr der nächsten 10 Min. aus den letzten ~6–10 Minuten."""
+    hist = sorted(snap_store().get(fid, []), key=lambda h: h[0])
+    out = []
+    zero = {k: 0 for k in ("xg", "sot", "shots", "box", "cor")}
+    for i, (mb, sb) in enumerate(hist):
+        if mb <= 0:
+            continue
+        prev = [h for h in hist[:i] if mb - h[0] >= 6]
+        ma, sa = prev[-1] if prev else (0, {"home": zero, "away": zero})
+        win = mb - ma
+        dh = {k: max(0, (sb["home"][k] or 0) - (sa["home"][k] or 0)) for k in sb["home"]}
+        da = {k: max(0, (sb["away"][k] or 0) - (sa["away"][k] or 0)) for k in sb["away"]}
+        out.append((mb, _p10(_intensity(dh) / win * 90), _p10(_intensity(da) / win * 90), not prev))
+    return out
+
+
+def l5_goals(team_id, fid_now):
+    try:
+        games = [g for g in team_last(team_id) if g["fixture"]["id"] != fid_now][:5]
+    except Exception:
+        return None
+    gf = ga = 0
+    for g in games:
+        home = g["teams"]["home"]["id"] == team_id
+        a, b = (g["goals"]["home"] or 0), (g["goals"]["away"] or 0)
+        gf, ga = (gf + a, ga + b) if home else (gf + b, ga + a)
+    return gf, ga, len(games)
+
+
+def threat_chart(r, with_l5=False):
+    f, fid, minute, m = r["f"], r["fid"], r["minute"], r["m"]
+    home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
+    HC, AC = "#6FB6F2", "#F0607A"
+    # Tor-Chance der nächsten 10 Min. pro Team (Modell inkl. Druck der letzten Minuten)
+    rest = max(95 - minute, 10) if minute < 90 else 5
+    k = min(1.0, 10 / rest)
+    ph, pa = 1 - math.exp(-m["lh"] * k), 1 - math.exp(-m["la"] * k)
+    # Match (ganzes Spiel) vs. zuletzt
+    snap = _snap(r["S"])
+    ih, ia = _isnap(snap["home"]), _isnap(snap["away"])
+    p_match = 1 - (1 - _p10(ih / max(minute, 1) * 90)) * (1 - _p10(ia / max(minute, 1) * 90))
+    ser = threat_series(fid)
+    real = [x for x in ser if not x[3]]
+    p_rec = (1 - (1 - real[-1][1]) * (1 - real[-1][2])) if real else None
+    # Grafik
+    W, Hh, L, T, B = 320, 150, 26, 8, 18
+    end = max(90, minute + 3)
+    X = lambda mn: L + mn / end * (W - L - 4)
+    Y = lambda p: T + (1 - min(p, 1)) * (Hh - T - B)
+    grid = "".join(f'<line x1="{L}" y1="{Y(p):.1f}" x2="{W - 4}" y2="{Y(p):.1f}" stroke="#ffffff14" stroke-width="0.6"/>'
+                   f'<text x="{L - 4}" y="{Y(p) + 3:.1f}" font-size="7.5" fill="#8a8a8a" text-anchor="end">{int(p * 100)}%</text>'
+                   for p in (0, .25, .5, .75, 1))
+    grid += "".join(f'<text x="{X(mn):.1f}" y="{Hh - 5}" font-size="7.5" fill="#8a8a8a" text-anchor="{'end' if mn == 90 else 'middle'}">{mn}\'</text>'
+                    for mn in (0, 15, 30, 45, 60, 75, 90))
+    grid += f'<line x1="{X(45):.1f}" y1="{T}" x2="{X(45):.1f}" y2="{Hh - B}" stroke="#ffffff22" stroke-dasharray="2 3"/>'
+    def path(idx, col):
+        if not ser:
+            return ""
+        d, est_d, prev_y, ma = "", "", None, 0
+        for x in ser:
+            mb, p, est = x[0], x[idx], x[3]
+            y = Y(p)
+            seg = (f"M{X(ma):.1f},{prev_y:.1f}L{X(ma):.1f},{y:.1f}" if prev_y is not None else "") + f"M{X(ma):.1f},{y:.1f}L{X(mb):.1f},{y:.1f}"
+            if est:
+                est_d += seg
+            else:
+                d += seg
+            prev_y, ma = y, mb
+        out = ""
+        if est_d:
+            out += f'<path d="{est_d}" fill="none" stroke="{col}" stroke-width="1.4" opacity=".5" stroke-dasharray="3 2"/>'
+        if d:
+            out += f'<path d="{d}" fill="none" stroke="{col}" stroke-width="1.8" stroke-linejoin="round"/>'
+        return out
+    lines = path(1, HC) + path(2, AC)
+    hid = f["teams"]["home"]["id"]
+    def val_at(mn, idx):
+        v = [x for x in ser if x[0] <= mn + 1]
+        return v[-1][idx] if v else 0.3
+    marks = ""
+    for e in f.get("events") or []:
+        t, det = e.get("type"), norm(e.get("detail", ""))
+        if t == "Goal" and "missed" not in det:
+            mn = (e.get("time") or {}).get("elapsed") or 0
+            ishome = (e.get("team") or {}).get("id") == hid
+            col = HC if ishome else AC
+            y = Y(val_at(mn, 1 if ishome else 2)) - 2
+            marks += (f'<circle cx="{X(mn):.1f}" cy="{max(y, T + 6):.1f}" r="6" fill="#fff" stroke="{col}" stroke-width="1.6"/>'
+                      f'<text x="{X(mn):.1f}" y="{max(y, T + 6) + 3:.1f}" font-size="7.5" text-anchor="middle">⚽</text>')
+        elif t == "Card" and "red" in det:
+            mn = (e.get("time") or {}).get("elapsed") or 0
+            marks += f'<rect x="{X(mn) - 2.5:.1f}" y="{Hh - B - 9}" width="5" height="7" rx="1" fill="#E5383B"/>'
+    now = f'<line x1="{X(minute):.1f}" y1="{T}" x2="{X(minute):.1f}" y2="{Hh - B}" stroke="#4ADE80" stroke-width="1"/>'
+    svg = (f'<svg viewBox="0 0 {W} {Hh}" width="100%" style="display:block">{grid}{now}{lines}{marks}</svg>')
+    # Kopf
+    tot = ph + pa
+    wh = ph / tot * 100 if tot else 50
+    def chip(txt, gold=False):
+        st_ = ("border:1px solid #C9A227;background:#3A3214;color:#F4D35E" if gold else "border:1px solid #3a3a3a;color:#ddd")
+        return f'<span style="{st_};border-radius:8px;padding:3px 9px;font-weight:600;font-size:.85rem">{txt}</span>'
+    l5 = ""
+    if with_l5:
+        a, b = l5_goals(hid, fid), l5_goals(f["teams"]["away"]["id"], fid)
+        def cell(v, col):
+            return (f'<span style="color:{col};font-weight:700">{v[0]}</span> <span style="color:#999">GF</span> '
+                    f'<span style="color:{col};font-weight:700;margin-left:6px">{v[1]}</span> <span style="color:#999">GA</span>') if v else "–"
+        l5 = (f'<div style="display:grid;grid-template-columns:1fr auto;gap:2px 10px;margin:6px 0 2px;font-size:.88rem">'
+              f'<span style="color:{HC}">{H(home)}</span><span>{cell(a, HC)}</span>'
+              f'<span style="color:{AC}">{H(away)}</span><span>{cell(b, AC)}</span></div>'
+              f'<div style="color:#888;font-size:.72rem">GF/GA = Tore / Gegentore in den letzten 5 Spielen</div>')
+    rec_gold = p_rec is not None and p_rec > p_match * 1.15
+    head = (f'<div style="display:flex;align-items:center;gap:8px;margin-top:6px">'
+            f'<span style="background:#16324A;color:{HC};border-radius:8px;padding:3px 8px;font-weight:700">{de(ph * 100, 0)} %</span>'
+            f'<div style="flex:1;height:6px;border-radius:4px;background:#2a2a2a;position:relative;overflow:hidden">'
+            f'<i style="position:absolute;left:0;top:0;bottom:0;width:{wh * min(tot, 1):.1f}%;background:{HC}"></i>'
+            f'<i style="position:absolute;right:0;top:0;bottom:0;width:{(100 - wh) * min(tot, 1):.1f}%;background:{AC}"></i></div>'
+            f'<span style="background:#3A1620;color:{AC};border-radius:8px;padding:3px 8px;font-weight:700">{de(pa * 100, 0)} %</span></div>'
+            f'<div style="color:#999;font-size:.72rem;margin-top:3px">Chance auf ein Tor in den nächsten 10 Min. pro Team</div>'
+            f'<div style="display:flex;justify-content:space-between;margin:8px 0 2px">'
+            f'{chip(f"Spiel {de(p_match * 100, 0)} %")}'
+            f'{chip(f"Zuletzt {de(p_rec * 100, 0)} %" if p_rec is not None else "Zuletzt –", gold=rec_gold)}</div>')
+    note = ("Kurve füllt sich, solange die App offen ist (alle 2 Min.). Gestrichelt = Durchschnitt vor dem ersten Abruf."
+            if len(real) < 3 else f"Tor-Gefahr nächste 10 Min. · {len(real)} Messpunkte")
+    return (f'<div style="background:#141414;border-radius:14px;padding:12px 12px 8px;margin-top:10px;color:#eee">'
+            f'<div style="display:flex;justify-content:space-between;font-size:.8rem"><b style="color:{HC}">● {H(home)}</b>'
+            f'<b style="letter-spacing:.04em;color:#bbb">TOR-GEFAHR</b><b style="color:{AC}">{H(away)} ●</b></div>'
+            f'{l5}{head}{svg}<div style="color:#888;font-size:.72rem">{H(note)}</div></div>')
 
 
 # ======================= 🏀 BASKETBALL (API-Basketball von API-Sports, gleicher Key) =======================
