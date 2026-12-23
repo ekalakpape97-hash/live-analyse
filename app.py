@@ -805,6 +805,11 @@ def ui():
             f'<p class="wr-small">API-Football übrig heute: {left}{odds_left}</p>', unsafe_allow_html=True)
     bank = st.session_state.get("bank", 100.0)
 
+    sport = st.radio("Sportart", ["⚽ Fußball", "🏀 Basketball"], horizontal=True, key="sport", label_visibility="collapsed")
+    if sport.startswith("🏀"):
+        basketball_ui(bank)
+        return
+
     if st.session_state.get("detail_fid"):
         detail_page(bank)
         return
@@ -3761,6 +3766,429 @@ def flow_svg(r):
     return (f'<div style="margin-top:8px"><div class="wr-small" style="display:flex;justify-content:space-between">'
             f'<span style="color:#2E9E5B">▲ {H(home)}</span><b>Spielverlauf</b><span style="color:#4361EE">▼ {H(away)}</span></div>'
             f'{svg}<div class="wr-small">{H(note)}</div></div>')
+
+
+# ======================= 🏀 BASKETBALL (API-Basketball von API-Sports, gleicher Key) =======================
+BB = "https://v1.basketball.api-sports.io"
+BB_LIVE = ("Q1", "Q2", "Q3", "Q4", "OT", "BT", "HT")
+BB_TOP = [12, 120, 117, 194, 52, 104, 45, 31, 202, 132, 40]   # NBA, EuroLeague, EuroCup, Liga ACB, BBL ... (IDs werden nur für die Sortierung genutzt)
+
+
+def bb_get(path, **params):
+    r = requests.get(BB + path, params=params, headers={"x-apisports-key": AF_KEY}, timeout=20)
+    if r.status_code in (401, 403):
+        raise RuntimeError("API-Basketball nimmt den Key nicht an. Im API-Sports-Dashboard prüfen, ob „Basketball“ freigeschaltet ist (gleicher Key wie Fußball).")
+    r.raise_for_status()
+    js = r.json()
+    if js.get("errors"):
+        raise RuntimeError(f"API-Basketball meldet: {js['errors']}")
+    st.session_state["bb_left"] = r.headers.get("x-ratelimit-requests-remaining", "?")
+    return js.get("response", [])
+
+
+@st.cache_data(ttl=90, show_spinner=False)
+def bb_games(date):
+    return bb_get("/games", date=date, timezone="Europe/Berlin")
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def bb_odds(gid):
+    r = bb_get("/odds", game=gid)
+    return r[0].get("bookmakers", []) if r else []
+
+
+@st.cache_data(ttl=90, show_spinner=False)
+def bb_stats(gid):
+    return bb_get("/games/statistics/teams", id=gid)
+
+
+def bb_qlen(g):
+    lg = norm(g["league"].get("name", ""))
+    return 12 if (g["league"].get("id") == 12 or lg in ("nba", "wnba") or "nba" in lg) else 10
+
+
+def bb_state(g):
+    """Gespielte Minuten, Gesamtlänge, Spielstand."""
+    qlen = bb_qlen(g)
+    total = 4 * qlen
+    stt = g.get("status") or {}
+    short = stt.get("short", "")
+    sc = g.get("scores") or {}
+    hs, as_ = (sc.get("home") or {}).get("total") or 0, (sc.get("away") or {}).get("total") or 0
+    timer = fnum(stt.get("timer"))
+    if short in ("Q1", "Q2", "Q3", "Q4"):
+        q = int(short[1])
+        inq = min(max(timer if timer is not None else qlen / 2, 0), qlen)
+        el = (q - 1) * qlen + inq
+    elif short == "HT":
+        el = 2 * qlen
+    elif short == "BT":
+        done = sum(1 for k in ("quarter_1", "quarter_2", "quarter_3", "quarter_4") if (sc.get("home") or {}).get(k) is not None)
+        el = max(done, 1) * qlen
+    elif short == "OT":
+        el, total = total + (timer or 2.5), total + 5
+    else:
+        el = 0
+    return {"el": min(el, total), "total": total, "qlen": qlen, "hs": int(hs), "as": int(as_), "short": short}
+
+
+def _phi(x):
+    return 0.5 * (1 + math.erf(x / math.sqrt(2)))
+
+
+def bb_model(g, prior_margin=0.0, prior_total=None):
+    """Siegchance (Normalverteilung der Endstands-Differenz) und Punkte-Prognose."""
+    s_ = bb_state(g)
+    nba = s_["qlen"] == 12
+    sigma_full = 13.5 if nba else 12.0
+    avg_total = 228.0 if nba else 160.0
+    el, tot = s_["el"], s_["total"]
+    rem = max(tot - el, 0)
+    frac = rem / tot if tot else 0
+    lead = s_["hs"] - s_["as"]
+    exp_margin = lead + prior_margin * frac
+    sd = max(sigma_full * math.sqrt(frac), 0.5)
+    # 0,85: etwas breitere Ränder (Aufholjagden kommen öfter vor als die Normalverteilung sagt)
+    p_home = _phi(0.85 * exp_margin / sd) if rem > 0 else (1.0 if lead > 0 else 0.0 if lead < 0 else 0.5)
+    if rem > 2:
+        p_home = min(max(p_home, 0.01), 0.99)
+    cur = s_["hs"] + s_["as"]
+    base_rate = (prior_total or avg_total) / tot
+    if el >= 4:
+        live_rate = cur / el
+        w = min(el / tot, 0.75)
+        rate = w * live_rate + (1 - w) * base_rate
+    else:
+        rate = base_rate
+    proj = cur + rate * rem
+    pace = (cur / el) / base_rate if el >= 4 else 1.0
+    return {**s_, "lead": lead, "p_home": p_home, "proj": proj, "rem": rem, "pace": pace, "sd_tot": max(17.0 * math.sqrt(frac), 1.0)}
+
+
+def bb_quarters(g):
+    sc = g.get("scores") or {}
+    cells = ""
+    for k, lab in (("quarter_1", "Q1"), ("quarter_2", "Q2"), ("quarter_3", "Q3"), ("quarter_4", "Q4"), ("over_time", "OT")):
+        h, a = (sc.get("home") or {}).get(k), (sc.get("away") or {}).get(k)
+        if h is None and a is None:
+            continue
+        cells += (f'<div style="text-align:center;min-width:44px"><div class="wr-small">{lab}</div>'
+                  f'<b style="color:{"#2E9E5B" if (h or 0) > (a or 0) else "inherit"}">{h if h is not None else "–"}</b>:'
+                  f'<b style="color:{"#4361EE" if (a or 0) > (h or 0) else "inherit"}">{a if a is not None else "–"}</b></div>')
+    return f'<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">{cells}</div>' if cells else ""
+
+
+def bb_run(g):
+    """Lauf: Wer hat das letzte (laufende) Viertel gewonnen?"""
+    sc = g.get("scores") or {}
+    last = None
+    for k in ("over_time", "quarter_4", "quarter_3", "quarter_2", "quarter_1"):
+        h, a = (sc.get("home") or {}).get(k), (sc.get("away") or {}).get(k)
+        if h is not None and a is not None and (h or a):
+            last = (k, h, a)
+            break
+    if not last:
+        return ""
+    k, h, a = last
+    lab = {"quarter_1": "1. Viertel", "quarter_2": "2. Viertel", "quarter_3": "3. Viertel", "quarter_4": "4. Viertel", "over_time": "Verlängerung"}[k]
+    home, away = g["teams"]["home"]["name"], g["teams"]["away"]["name"]
+    d = h - a
+    if abs(d) >= 6:
+        return f'🔥 Lauf: <b>{H(home if d > 0 else away)}</b> gewinnt das {lab} {max(h, a)}:{min(h, a)}'
+    return f'➖ {lab} ausgeglichen ({h}:{a})'
+
+
+def bb_card(g):
+    m = bb_model(g)
+    home, away = g["teams"]["home"]["name"], g["teams"]["away"]["name"]
+    stt = g.get("status") or {}
+    qtxt = {"HT": "Halbzeit", "BT": "Viertelpause", "OT": "Verlängerung"}.get(m["short"], f'{m["short"]}' + (f' · {stt.get("timer")}\'' if stt.get("timer") else ""))
+    fav_p = max(m["p_home"], 1 - m["p_home"])
+    fav = home if m["p_home"] >= 0.5 else away
+    sieg = (f'<b>{H(fav)}</b> gewinnt sehr wahrscheinlich' if fav_p >= 0.85 else f'<b>{H(fav)}</b> ist vorne' if fav_p >= 0.6 else "Offenes Spiel")
+    pace_w = "🔥 sehr schnell" if m["pace"] >= 1.12 else "⚡ schnell" if m["pace"] >= 1.04 else "➖ normal" if m["pace"] >= 0.94 else "🧊 langsam"
+    return ('<div class="wr-card">'
+            f'<div class="wr-game" style="font-size:1.2rem"><span class="h">{H(home)}</span> {m["hs"]}:{m["as"]} <span class="a">{H(away)}</span></div>'
+            f'<div class="wr-meta">{H(qtxt)} · {H(g["league"].get("name", ""))} · {H((g.get("country") or {}).get("name", ""))}</div>'
+            f'<div style="margin-top:8px">🏆 {sieg} · Siegchance {H(home)} {de(m["p_home"] * 100, 0)} % · {H(away)} {de((1 - m["p_home"]) * 100, 0)} %</div>'
+            f'<div class="wr-bar" style="margin-top:6px"><i style="width:{m["p_home"] * 100:.1f}%;background:#2E9E5B"></i><i style="width:{(1 - m["p_home"]) * 100:.1f}%;background:#4361EE"></i></div>'
+            f'<div style="margin-top:6px">🏀 Punkte-Prognose: <b>{de(m["proj"], 0)}</b> (jetzt {m["hs"] + m["as"]}) · Tempo {pace_w} ({de(m["pace"], 2)}×)</div>'
+            + (f'<div style="margin-top:4px">{bb_run(g)}</div>' if bb_run(g) else "")
+            + bb_quarters(g) + '</div>')
+
+
+def bb_pick_pre(books):
+    """Pinnacle (sonst Median): Sieger, Handicap-Hauptlinie, Over/Under-Hauptlinie."""
+    import statistics
+    ml, sp, tl = {}, {}, {}
+    pin_ml = None
+    for bk in books or []:
+        is_pin = "pinnacle" in norm(bk.get("name", ""))
+        for bet in bk.get("bets", []):
+            name = norm(bet.get("name", ""))
+            vals = bet.get("values", [])
+            if name in ("home/away", "moneyline", "3way result") and name != "3way result":
+                d = {norm(v.get("value", "")): fnum(v.get("odd")) for v in vals}
+                if d.get("home") and d.get("away"):
+                    ml.setdefault("pairs", []).append((d["home"], d["away"]))
+                    if is_pin:
+                        pin_ml = (d["home"], d["away"])
+            elif name in ("over/under", "over/under (incl. overtime)", "total points"):
+                lines = {}
+                for v in vals:
+                    mm = re.match(r"(over|under)\s*([\d.]+)", norm(v.get("value", "")))
+                    if mm and fnum(v.get("odd")):
+                        lines.setdefault(float(mm.group(2)), {})[mm.group(1)] = fnum(v.get("odd"))
+                best = min((abs(d_["over"] - d_["under"]), ln) for ln, d_ in lines.items() if "over" in d_ and "under" in d_) if lines else None
+                if best:
+                    tl.setdefault("lines", []).append((best[1], lines[best[1]]["over"], lines[best[1]]["under"]))
+            elif name in ("asian handicap", "handicap result", "point spread"):
+                lines = {}
+                for v in vals:
+                    mm = re.match(r"(home|away)\s*([+-]?[\d.]+)", norm(v.get("value", "")))
+                    if mm and fnum(v.get("odd")):
+                        ln = float(mm.group(2)) if mm.group(1) == "home" else -float(mm.group(2))
+                        lines.setdefault(ln, {})[mm.group(1)] = fnum(v.get("odd"))
+                best = min((abs(d_["home"] - d_["away"]), ln) for ln, d_ in lines.items() if "home" in d_ and "away" in d_) if lines else None
+                if best:
+                    sp.setdefault("lines", []).append(best[1])
+    out = {"n": len(books or [])}
+    pair = pin_ml or (tuple(statistics.median(x) for x in zip(*ml["pairs"])) if ml.get("pairs") else None)
+    if pair:
+        s_ = 1 / pair[0] + 1 / pair[1]
+        out.update(q_home=pair[0], q_away=pair[1], p_home=(1 / pair[0]) / s_, margin=(s_ - 1) * 100, src="Pinnacle" if pin_ml else "Schnitt")
+        if ml.get("pairs"):
+            out["best_home"] = max(p[0] for p in ml["pairs"])
+            out["best_away"] = max(p[1] for p in ml["pairs"])
+    if tl.get("lines"):
+        ln = statistics.median(x[0] for x in tl["lines"])
+        near = min(tl["lines"], key=lambda x: abs(x[0] - ln))
+        out.update(total=near[0], q_over=near[1], q_under=near[2])
+    if sp.get("lines"):
+        out["spread"] = statistics.median(sp["lines"])   # Heim-Handicap, z. B. -5.5 = Heim Favorit mit 5,5
+    return out
+
+
+def bb_prior(pre):
+    if pre.get("spread") is not None:
+        return -pre["spread"]
+    if pre.get("p_home"):
+        p = min(max(pre["p_home"], 0.02), 0.98)
+        lo, hi = -40.0, 40.0
+        for _ in range(40):
+            mid = (lo + hi) / 2
+            if _phi(mid / 12.0) < p:
+                lo = mid
+            else:
+                hi = mid
+        return (lo + hi) / 2
+    return 0.0
+
+
+def bb_stat_bars(st_list, home, away):
+    if not st_list or len(st_list) < 2:
+        return ""
+    t = {0: st_list[0], 1: st_list[1]}
+    def gv(d, *path):
+        for k in path:
+            d = (d or {}).get(k) if isinstance(d, dict) else None
+        return fnum(d)
+    rows = [("Wurfquote", ("field_goals", "percentage"), "%"), ("Dreier-Quote", ("threepoint_goals", "percentage"), "%"),
+            ("Rebounds", ("rebounds", "total"), ""), ("Assists", ("assists",), ""), ("Ballverluste", ("turnovers",), ""),
+            ("Steals", ("steals",), ""), ("Blocks", ("blocks",), "")]
+    html = ""
+    for lab, path, unit in rows:
+        a, b = gv(t[0], *path), gv(t[1], *path)
+        if a is None or b is None:
+            continue
+        tot = (a + b) or 1
+        better_home = a < b if lab == "Ballverluste" else a > b
+        html += (f'<div class="wr-stat"><span class="n" style="color:var(--h)">{de(a, 0)}{unit}</span><div class="bar"><small>{lab}{" (weniger = besser)" if lab == "Ballverluste" else ""}</small>'
+                 f'<span class="l"><i style="width:{a / tot * 100:.0f}%"></i></span><span class="r"><i style="width:{b / tot * 100:.0f}%"></i></span></div>'
+                 f'<span class="n" style="color:var(--a)">{de(b, 0)}{unit}</span></div>')
+    return f'<div class="wr-h2">Wer ist besser?</div><div class="wr-card">{html}</div>' if html else ""
+
+
+def bb_detail(bank):
+    g = (st.session_state.get("bb_detail") or {}).get("g")
+    if st.button("‹ Zurück", key="bb_back"):
+        st.session_state["bb_detail"] = None
+        st.rerun()
+    if not g:
+        return
+    gid = g["id"]
+    try:
+        fresh = next((x for x in bb_games(g["date"][:10]) if x["id"] == gid), g)
+    except Exception:
+        fresh = g
+    g = fresh
+    home, away = g["teams"]["home"]["name"], g["teams"]["away"]["name"]
+    try:
+        pre = bb_pick_pre(bb_odds(gid))
+    except Exception:
+        pre = {}
+    live = (g.get("status") or {}).get("short") in BB_LIVE
+    m = bb_model(g, bb_prior(pre), pre.get("total"))
+    if live:
+        st.markdown(bb_card(g), unsafe_allow_html=True)
+    else:
+        st.markdown(f'<div class="wr-card"><div class="wr-game"><span class="h">{H(home)}</span> – <span class="a">{H(away)}</span></div>'
+                    f'<div class="wr-meta">{H(g["date"][11:16])} Uhr · {H(g["league"].get("name", ""))}</div></div>', unsafe_allow_html=True)
+    if live:
+        bb_live_odds_block(g, m, pre, home, away, bank)
+    else:
+        bb_pre_odds_block(pre, home, away)
+    if live:
+        try:
+            st.markdown(bb_stat_bars(bb_stats(gid), home, away), unsafe_allow_html=True)
+        except Exception:
+            pass
+    st.markdown('<p class="wr-small">Siegchance: Normalverteilung der Endstands-Differenz (Führung + Vorab-Handicap, Rest-Spielzeit). '
+                'Punkte-Prognose: aktuelles Tempo, mit der Vorab-Linie gemischt. Wetten ab 18.</p>', unsafe_allow_html=True)
+
+
+def _bb_row(label, q, p, note=""):
+    val = (p * q - 1) * 100 if (p is not None and q) else None
+    in_plan = q is not None and Q_MIN <= q <= Q_MAX
+    col = ("var(--mut)" if (q and not Q_HIDE <= q <= 2.2) else "var(--good)" if (val is not None and val >= VALUE_MIN)
+           else "var(--bad)" if (val is not None and val < 0) else "inherit")
+    html_ = ('<div style="padding:8px 0;border-top:1px solid var(--line)">'
+             f'<div style="display:flex;justify-content:space-between;gap:8px"><b>{H(label)}</b><span style="white-space:nowrap"><b style="font-size:1.1rem">{de(q) if q else "–"}</b>'
+             f' · Value <b style="color:{col}">{("+" if val >= 0 else "") + de(val, 0) + " %" if val is not None else "–"}</b></span></div>'
+             f'<div class="wr-small">Chance {de(p * 100, 0) if p is not None else "–"} %' + (f' · Mindestquote {de(1.05 / p)}' if p else "")
+             + (f' · {note}' if note else "") + ('' if in_plan or not q else ' · <i>außerhalb deines Plans</i>') + '</div></div>')
+    return html_, val, in_plan
+
+
+def bb_pre_odds_block(pre, home, away):
+    rows, tips = "", []
+    if pre.get("q_home"):
+        for lab, q, p in ((f"Sieg {home}", pre.get("best_home", pre["q_home"]), pre["p_home"]), (f"Sieg {away}", pre.get("best_away", pre["q_away"]), 1 - pre["p_home"])):
+            h_, val, ok = _bb_row(lab, q, p, f"faire Quote {de(1 / p)} ({pre.get('src', '')})")
+            rows += h_
+            if ok and val is not None and val >= VALUE_MIN:
+                tips.append(f"✅ {lab} @ {de(q)} · Value +{de(val, 0)} %")
+    if pre.get("total"):
+        po = (1 / pre["q_over"]) / (1 / pre["q_over"] + 1 / pre["q_under"])
+        for lab, q, p in ((f"Über {de(pre['total'], 1)} Punkte", pre["q_over"], po), (f"Unter {de(pre['total'], 1)} Punkte", pre["q_under"], 1 - po)):
+            rows += _bb_row(lab, q, p, "Hauptlinie")[0]
+    info = []
+    if pre.get("spread") is not None:
+        info.append(f"Handicap: {H(home)} {'+' if pre['spread'] > 0 else ''}{de(pre['spread'], 1)}")
+    if pre.get("margin") is not None:
+        info.append(f"Marge {de(pre['margin'], 1)} % · faire Quote aus {H(pre.get('src', ''))} · {pre.get('n', 0)} Buchmacher")
+    st.markdown('<div class="wr-h2">💶 Quoten vor dem Spiel</div><div class="wr-card">'
+                + (rows or '<p class="wr-small">Keine Quoten für dieses Spiel.</p>')
+                + "".join(f'<p style="margin:6px 0">{H(t)}</p>' for t in tips)
+                + (f'<p class="wr-small" style="margin:6px 0 0">{" · ".join(info)}</p>' if info else "") + '</div>', unsafe_allow_html=True)
+
+
+def bb_live_odds_block(g, m, pre, home, away, bank):
+    """Live: API-Basketball liefert keine Live-Quoten – faire Live-Quoten + Eingabe deiner Quote."""
+    gid = g["id"]
+    ph = m["p_home"]
+    lo, hi = m["proj"] - 1.28 * m["sd_tot"], m["proj"] + 1.28 * m["sd_tot"]
+    vor = ""
+    if pre.get("q_home"):
+        vor = f' · vor dem Spiel: {H(home)} {de(pre["q_home"])} / {H(away)} {de(pre["q_away"])}' + (f' · Linie {de(pre["total"], 1)}' if pre.get("total") else "")
+    st.markdown('<div class="wr-h2">💶 Faire Live-Quoten (laut Modell)</div><div class="wr-card">'
+                f'<div>🏆 Sieg {H(home)}: <b>{de(ph * 100, 0)} %</b> → faire Quote <b>{de(1 / ph) if ph > 0.01 else "–"}</b> · Mindestquote {de(1.05 / ph) if ph > 0.01 else "–"}</div>'
+                f'<div>🏆 Sieg {H(away)}: <b>{de((1 - ph) * 100, 0)} %</b> → faire Quote <b>{de(1 / (1 - ph)) if ph < 0.99 else "–"}</b> · Mindestquote {de(1.05 / (1 - ph)) if ph < 0.99 else "–"}</div>'
+                f'<div style="margin-top:6px">🏀 Punkte-Prognose <b>{de(m["proj"], 0)}</b> (80 % zwischen {de(lo, 0)} und {de(hi, 0)})</div>'
+                f'<p class="wr-small" style="margin:6px 0 0">API-Basketball liefert keine Live-Quoten. Unten Live-Linie und Quoten aus deiner App eintippen – dann rechnet die App den Value{vor}.</p></div>',
+                unsafe_allow_html=True)
+    c1, c2 = st.columns(2)
+    with c1:
+        line = st.number_input("Live-Punktelinie", min_value=50.0, max_value=350.0, step=0.5, format="%.1f",
+                               value=float(round(m["proj"]) + 0.5), key=f"bbl_line_{gid}")
+        q_over = st.number_input("Quote Über", min_value=1.0, max_value=20.0, value=1.90, step=0.01, format="%.2f", key=f"bbl_qo_{gid}")
+        q_home = st.number_input(f"Quote Sieg {home[:14]}", min_value=1.0, max_value=50.0, value=1.0, step=0.01, format="%.2f", key=f"bbl_qh_{gid}")
+    with c2:
+        st.markdown('<div style="height:68px"></div>', unsafe_allow_html=True)
+        q_under = st.number_input("Quote Unter", min_value=1.0, max_value=20.0, value=1.90, step=0.01, format="%.2f", key=f"bbl_qu_{gid}")
+        q_away = st.number_input(f"Quote Sieg {away[:14]}", min_value=1.0, max_value=50.0, value=1.0, step=0.01, format="%.2f", key=f"bbl_qa_{gid}")
+    p_over = 1 - _phi((line - m["proj"]) / m["sd_tot"])
+    rows, tips = "", []
+    for lab, q, p in ((f"Über {de(line, 1)}", q_over, p_over), (f"Unter {de(line, 1)}", q_under, 1 - p_over),
+                      (f"Sieg {home}", q_home if q_home > 1.0 else None, ph), (f"Sieg {away}", q_away if q_away > 1.0 else None, 1 - ph)):
+        if q is None:
+            continue
+        h_, val, ok = _bb_row(lab, q, p)
+        rows += h_
+        if ok and val is not None and val >= VALUE_MIN:
+            tips.append(f"✅ {lab} @ {de(q)} · Value +{de(val, 0)} % · Einsatz {de(bank_stake('go', bank))} €")
+    st.markdown('<div class="wr-card">' + rows + ("".join(f'<p style="margin:6px 0">{H(t)}</p>' for t in tips) if tips else
+                '<p class="wr-small" style="margin:6px 0 0">Kein Value mit diesen Quoten. Sieg-Quoten: 1,00 = leer lassen.</p>') + '</div>',
+                unsafe_allow_html=True)
+
+
+def basketball_ui(bank):
+    if st.session_state.get("bb_detail"):
+        bb_detail(bank)
+        return
+    t_live, t_pre = st.tabs(["🔴 Live", "📅 Vor dem Spiel"])
+    with t_live:
+        c1, c2 = st.columns(2)
+        with c1:
+            st.toggle("Alle Ligen", value=True, key="bb_alle")
+        with c2:
+            auto = st.toggle("Auto alle 2 Min.", value=True, key="bb_auto")
+        frag = getattr(st, "fragment", None)
+        if auto and frag:
+            frag(run_every=120)(bb_live_body)()
+        else:
+            bb_live_body()
+    with t_pre:
+        bb_pre_body()
+
+
+def _bb_sort(g):
+    return (g["league"].get("id") not in BB_TOP, g.get("timestamp") or 0)
+
+
+def bb_live_body():
+    try:
+        games = bb_games(berlin_today(0))
+    except Exception as e:
+        st.error(f"Basketball-Spiele konnten nicht geladen werden: {e}")
+        return
+    live = [g for g in games if (g.get("status") or {}).get("short") in BB_LIVE]
+    if not st.session_state.get("bb_alle", True):
+        live = [g for g in live if g["league"].get("id") in BB_TOP]
+    st.markdown(f'<p class="wr-small">{len(live)} Spiele live · 1 Abfrage pro Aktualisierung · API-Basketball übrig heute: {H(st.session_state.get("bb_left", "?"))}</p>',
+                unsafe_allow_html=True)
+    if not live:
+        st.markdown('<div class="wr-card"><b>Gerade kein Basketball live.</b><p class="wr-small">NBA läuft meist nachts (ca. 1–6 Uhr), Europa abends. Siehe „Vor dem Spiel“.</p></div>',
+                    unsafe_allow_html=True)
+        return
+    for g in sorted(live, key=_bb_sort):
+        st.markdown(bb_card(g), unsafe_allow_html=True)
+        if st.button("📊 Spiel öffnen: Quoten & Statistik ›", key=f"bb_open_{g['id']}", use_container_width=True):
+            st.session_state["bb_detail"] = {"g": g}
+            st.rerun()
+
+
+def bb_pre_body():
+    tag = st.radio("Tag", ["Heute", "Morgen"], horizontal=True, key="bb_tag", label_visibility="collapsed")
+    try:
+        games = bb_games(berlin_today(0 if tag == "Heute" else 1))
+    except Exception as e:
+        st.error(f"Basketball-Spiele konnten nicht geladen werden: {e}")
+        return
+    pre = sorted([g for g in games if (g.get("status") or {}).get("short") == "NS"], key=_bb_sort)
+    st.markdown(f'<p class="wr-small">{len(pre)} Spiele · Quoten beim Öffnen (1 Abfrage pro Spiel)</p>', unsafe_allow_html=True)
+    if not pre:
+        st.markdown('<div class="wr-card"><b>Keine offenen Spiele.</b></div>', unsafe_allow_html=True)
+        return
+    leagues = {}
+    for g in pre:
+        leagues.setdefault(f'{(g.get("country") or {}).get("name", "")} · {g["league"].get("name", "")}', []).append(g)
+    for lg, gs in list(leagues.items())[:40]:
+        st.markdown(f'<div class="wr-h2" style="font-size:1.05rem">{H(lg)}</div>', unsafe_allow_html=True)
+        for g in gs:
+            if st.button(f'{g["date"][11:16]}  {g["teams"]["home"]["name"]} – {g["teams"]["away"]["name"]}', key=f"bb_popen_{g['id']}", use_container_width=True):
+                st.session_state["bb_detail"] = {"g": g}
+                st.rerun()
 
 
 ui()
