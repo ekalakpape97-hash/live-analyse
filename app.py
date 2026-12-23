@@ -117,14 +117,42 @@ def live_fixtures():
     return af_get("/fixtures", live="all")
 
 
+def berlin_now():
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("Europe/Berlin"))
+    except Exception:
+        return datetime.now(timezone(timedelta(hours=1)))
+
+
+def _tick():
+    """Auf der Spielseite mit Schnell-Aktualisierung ändert sich dieser Wert alle X Sek. -> frische Daten."""
+    return st.session_state.get("fast_tick", 0)
+
+
 @st.cache_data(ttl=60, show_spinner=False)
-def fixture_stats(fid):
+def _fixture_stats(fid, tick):
     return af_get("/fixtures/statistics", fixture=fid)
 
 
+def fixture_stats(fid):
+    return _fixture_stats(fid, _tick())
+
+
 @st.cache_data(ttl=45, show_spinner=False)
-def live_odds(fid):
+def _live_odds(fid, tick):
     return af_get("/odds/live", fixture=fid)
+
+
+def live_odds(fid):
+    return _live_odds(fid, _tick())
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fixture_fast(fid, tick):
+    """Ein Spiel komplett (Spielstand, Minute, Ereignisse, Statistik) mit 1 Abfrage."""
+    r = af_get("/fixtures", id=fid)
+    return r[0] if r else None
 
 
 @st.cache_data(ttl=90, show_spinner=False)
@@ -1503,10 +1531,10 @@ def pre_analysis(f, bank, tag=""):
 
 
 # ---------------- Scanner: Wer schießt das nächste Tor? ----------------
-def scan_one(f):
+def scan_one(f, stats_resp=None):
     fid, minute = f["fixture"]["id"], int(f["fixture"]["status"].get("elapsed") or 0)
     gh, ga = int(f["goals"]["home"] or 0), int(f["goals"]["away"] or 0)
-    S = stat_map(fixture_stats(fid), f["teams"]["home"]["id"])
+    S = stat_map(stats_resp if stats_resp else fixture_stats(fid), f["teams"]["home"]["id"])
     m = model(minute, gh, ga, S, fid)
     p1 = 1 - m["p0"]
     nh = m["lh"] / m["lam"] * p1 if m["lam"] else 0
@@ -3105,15 +3133,21 @@ def merged_history(fid):
 def detail_body(bank):
     fid = st.session_state.get("detail_fid")
     try:
-        fx = live_fixtures()
-    except Exception as e:
-        st.error(f"Live-Spiele konnten nicht geladen werden: {e}")
-        return
-    f = next((x for x in fx if x["fixture"]["id"] == fid), None)
-    if not f:
+        f = fixture_fast(fid, _tick())
+    except Exception:
+        f = None
+    if not f:   # Ersatz: aus der Liste aller Live-Spiele
+        try:
+            f = next((x for x in live_fixtures() if x["fixture"]["id"] == fid), None)
+        except Exception as e:
+            st.error(f"Spiel konnte nicht geladen werden: {e}")
+            return
+    if not f or f["fixture"]["status"].get("short") not in ("1H", "HT", "2H", "ET", "BT", "P", "LIVE", "INT", "SUSP"):
         st.markdown('<div class="wr-card"><b>Das Spiel läuft nicht mehr live</b> (abgepfiffen oder unterbrochen).</div>', unsafe_allow_html=True)
         return
-    r = scan_one(f)
+    r = scan_one(f, f.get("statistics") or None)
+    import time as _t
+    st.markdown(f'<p class="wr-small" style="text-align:right;margin:0">Stand {berlin_now().strftime("%H:%M:%S")}</p>', unsafe_allow_html=True)
     home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
     st.markdown(ov_card(r, with_l5=True), unsafe_allow_html=True)
 
@@ -3184,12 +3218,23 @@ def detail_page(bank):
     if st.button("‹ Zurück zur Übersicht", key="dt_back"):
         st.session_state["detail_fid"] = None
         st.rerun()
-    auto = st.toggle("Auto alle 90 Sek.", value=True, key="dt_auto")
+    SPEED = {"⚡ 15 Sek.": 15, "30 Sek.": 30, "60 Sek.": 60, "Aus": 0}
+    wahl = st.radio("Aktualisieren", list(SPEED), horizontal=True, key="dt_speed")
+    sec = SPEED[wahl]
+    st.markdown(f'<p class="wr-small" style="margin-top:-6px">{"Neue Daten alle " + str(sec) + " Sek. · ca. " + str(2 * 3600 // sec) + " Abfragen pro Stunde (Pro-Plan: 7.500 pro Tag)" if sec else "Nur beim Öffnen und Neu-Laden"}. '
+                'API-Football aktualisiert Live-Daten etwa alle 15 Sek. – schneller bringt nichts.</p>', unsafe_allow_html=True)
     frag = getattr(st, "fragment", None)
-    if auto and frag:
-        frag(run_every=90)(detail_body)(bank)
+    def body():
+        import time as _t
+        st.session_state["fast_tick"] = int(_t.time() // sec) if sec else 0
+        try:
+            detail_body(bank)
+        finally:
+            st.session_state["fast_tick"] = 0
+    if sec and frag:
+        frag(run_every=sec)(body)()
     else:
-        detail_body(bank)
+        body()
 
 
 # ---------------- 🎾 Tennis (The Odds API): Pinnacle als faire Quote, alle Buchmacher + Betano ----------------
