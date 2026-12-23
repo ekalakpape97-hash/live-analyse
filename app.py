@@ -18,6 +18,7 @@ Schlüssel in .streamlit/secrets.toml bzw. in den Streamlit-Secrets:
   APP_PASSWORT    = "..."      (optional, damit niemand sonst deine Abfragen verbraucht)
 """
 import html
+import json
 import math
 import os
 import re
@@ -46,6 +47,8 @@ GEMINI_KEY = _clean(secret("GEMINI_API_KEY"))
 CLAUDE_MODEL = _clean(secret("CLAUDE_MODEL")) or "claude-haiku-5-5"
 GEMINI_MODEL = _clean(secret("GEMINI_MODEL")) or "gemini-flash-latest"
 GITHUB_REPO = _clean(secret("GITHUB_REPO")) or "ekalakpape97-hash/live-analyse"
+GH_TOKEN = _clean(secret("GITHUB_TOKEN"))
+DATA_REPO = _clean(secret("DATA_REPO"))
 
 # ---------------- Regeln ----------------
 Q_MIN, Q_MAX, Q_HIDE = 1.40, 1.75, 1.35
@@ -818,7 +821,9 @@ def ui():
         pre_detail_page(bank)
         return
 
-    tab_live, tab_fit, tab_pre = st.tabs(["🔴 Live", "✅ Passt", "📅 Vor dem Spiel"])
+    tab_live, tab_fit, tab_pre, tab_bets = st.tabs(["🔴 Live", "✅ Passt", "📅 Vor dem Spiel", "📒 Wetten"])
+    with tab_bets:
+        bets_tab(bank)
     with tab_live:
         overview_tab(bank)
     with tab_fit:
@@ -2226,19 +2231,34 @@ def overview_body():
     elif flt.startswith("🧊"):
         rows = [r for r in rows if r["has_stats"] and r["p1"] < 0.4]
         rows.sort(key=lambda r: r["p1"])
+    elif flt.startswith("⭐"):
+        fol = set(store_get()["follow"])
+        extra = [x for x in rest if x["fixture"]["id"] in fol]
+        for x in extra:
+            try:
+                rows.append(scan_one(x))
+            except Exception:
+                pass
+        rows = [r for r in rows if r["fid"] in fol]
     st.markdown(f'<p class="wr-small">Stand {H(now)} Uhr · {len(rows) + len(rest)} Spiele live · {len(win)} im Wettfenster (Minute 55–80) · '
                 f'API übrig: {H(st.session_state.get("af_left", "?"))}</p>', unsafe_allow_html=True)
+    fol = set(store_get()["follow"])
     if flt == "Alle Spiele":
-        rows.sort(key=lambda r: (not (MIN_FROM <= r["minute"] <= MIN_TO), not r["has_stats"], -r["minute"]))
+        rows.sort(key=lambda r: (r["fid"] not in fol, not (MIN_FROM <= r["minute"] <= MIN_TO), not r["has_stats"], -r["minute"]))
     else:
         st.markdown(f'<p class="wr-small"><b>Filter:</b> {len(rows)} von {n_all} Spielen passen' + (" – stärkstes zuerst" if rows else "") + '</p>', unsafe_allow_html=True)
         if not rows:
             st.markdown('<div class="wr-status bad">Gerade passt kein Spiel zum Filter. Die Übersicht prüft automatisch weiter.</div>', unsafe_allow_html=True)
     for r in rows:
-        st.markdown(ov_card(r), unsafe_allow_html=True)
-        if st.button("📊 Spiel öffnen: Quoten & Form ›", key=f"ov_open_{r['fid']}", use_container_width=True):
-            st.session_state["detail_fid"] = r["fid"]
-            st.rerun()
+        st.markdown(ov_card(r).replace('<div class="wr-card">', '<div class="wr-card" style="border:2px solid #E0A800">', 1) if r["fid"] in fol else ov_card(r),
+                    unsafe_allow_html=True)
+        c1, c2 = st.columns([1, 3])
+        with c1:
+            star_button(r["fid"], f"ov_star_{r['fid']}")
+        with c2:
+            if st.button("📊 Spiel öffnen ›", key=f"ov_open_{r['fid']}", use_container_width=True):
+                st.session_state["detail_fid"] = r["fid"]
+                st.rerun()
     if rest:
         st.markdown(f'<div class="wr-h2">Weitere {len(rest)} Live-Spiele</div><div class="wr-card">' + "".join(
             f'<p style="margin:4px 0"><b>{x["fixture"]["status"].get("elapsed") or 0}\'</b> {H(x["teams"]["home"]["name"])} '
@@ -2254,7 +2274,7 @@ def overview_tab(bank):
         st.toggle("Alle Ligen", value=True, key="ov_alle")
     with c2:
         auto = st.toggle("Auto alle 2 Min.", value=True, key="ov_auto")
-    st.selectbox("Filter", ["Alle Spiele", "🎯 Wer schießt eher das nächste Tor? (klarer Favorit)", "🔥 Tor fällt wahrscheinlich", "🧊 Eher kein Tor mehr"],
+    st.selectbox("Filter", ["Alle Spiele", "⭐ Nur verfolgte Spiele", "🎯 Wer schießt eher das nächste Tor? (klarer Favorit)", "🔥 Tor fällt wahrscheinlich", "🧊 Eher kein Tor mehr"],
                  key="ov_filter")
     if st.session_state.get("ov_filter", "").startswith("🎯"):
         st.slider("Mindest-Chance aufs nächste Tor für ein Team", 35, 70, 45, step=5, format="%d %%", key="ov_min")
@@ -2944,7 +2964,16 @@ def detail_body(bank):
         st.markdown('<div class="wr-h2">⏱️ 1. Halbzeit: vor dem Spiel vs. jetzt</div>', unsafe_allow_html=True)
         ht_pre_vs_live_block(r)
 
-    # 2) Form
+    # 2) Wette speichern + Stern
+    star_button(fid, f"dt_star_{fid}")
+    try:
+        lv_q = pick_live_main(live_odds(fid), r["gh"] + r["ga"])
+        lv_q.update({"HT_" + k: v for k, v in pick_live_ht(live_odds(fid)).items()})
+    except Exception:
+        lv_q = {}
+    bet_form(f, r["minute"], r["gh"], r["ga"], lv_q, bank, live=True, first_half=bool(r.get("mh")))
+
+    # 3) Form
     if st.toggle("📜 Letzte 5 Spiele & Direktvergleich", key=f"dt_h_{fid}"):
         history_block(f)
 
@@ -3229,7 +3258,7 @@ def pre_overview_tab(bank):
         tag = st.radio("Tag", ["Heute", "Morgen"], horizontal=True, key="pov_tag", label_visibility="collapsed")
     with c2:
         alle = st.toggle("Alle Ligen", value=False, key="pov_alle")
-    flt = st.selectbox("Filter", ["Alle Spiele", "💎 Nur mit Value", "🔥 Torreich (Über 2,5)", "🧊 Torarm (Unter 2,5)", "💪 Klarer Favorit"], key="pov_filter")
+    flt = st.selectbox("Filter", ["Alle Spiele", "⭐ Nur verfolgte Spiele", "💎 Nur mit Value", "🔥 Torreich (Über 2,5)", "🧊 Torarm (Unter 2,5)", "💪 Klarer Favorit"], key="pov_filter")
     date = berlin_today(0 if tag == "Heute" else 1)
     try:
         fx = fixtures_by_date(date)
@@ -3270,16 +3299,25 @@ def pre_overview_tab(bank):
         games = [g for g in games if g["fair"].get("U2.5", 0) >= 0.55]
     elif flt.startswith("💪"):
         games = [g for g in games if max(g["fair"].get("1", 0), g["fair"].get("2", 0)) >= 0.6]
-    games.sort(key=lambda g: (g["f"]["fixture"]["date"], -(g["tips"][0]["value"] if g["tips"] else -99)))
+    fol = set(store_get()["follow"])
+    if flt.startswith("⭐"):
+        games = [g for g in games if g["f"]["fixture"]["id"] in fol]
+    games.sort(key=lambda g: (g["f"]["fixture"]["id"] not in fol, g["f"]["fixture"]["date"], -(g["tips"][0]["value"] if g["tips"] else -99)))
     st.markdown(f'<p class="wr-small">{len(games)} Spiele mit Quoten · {sum(1 for g in games if g["tips"])} mit Value · '
                 f'{sum(1 for g in games if g["tips"] and g["tips"][0]["lvl"] == "go")} grün · API übrig: {H(st.session_state.get("af_left", "?"))}</p>', unsafe_allow_html=True)
     if not games:
         st.markdown('<div class="wr-status bad">Kein Spiel passt zum Filter.</div>', unsafe_allow_html=True)
     for g in games:
-        st.markdown(pre_card(g), unsafe_allow_html=True)
-        if st.button("📊 Spiel öffnen: Form, Tore, Quoten ›", key=f"pov_open_{g['f']['fixture']['id']}", use_container_width=True):
-            st.session_state["pre_detail"] = {"f": g["f"], "tag": tag}
-            st.rerun()
+        gid_ = g["f"]["fixture"]["id"]
+        card = pre_card(g)
+        st.markdown(card.replace('<div class="wr-card">', '<div class="wr-card" style="border:2px solid #E0A800">', 1) if gid_ in fol else card, unsafe_allow_html=True)
+        c1, c2 = st.columns([1, 3])
+        with c1:
+            star_button(gid_, f"pov_star_{gid_}", fixture=g["f"])
+        with c2:
+            if st.button("📊 Spiel öffnen ›", key=f"pov_open_{gid_}", use_container_width=True):
+                st.session_state["pre_detail"] = {"f": g["f"], "tag": tag}
+                st.rerun()
     if no_odds and flt == "Alle Spiele":
         st.markdown(f'<div class="wr-h2">Noch ohne Quoten ({len(no_odds)})</div><div class="wr-card">' + "".join(
             f'<p style="margin:4px 0"><b>{H(f["fixture"]["date"][11:16])}</b> {H(f["teams"]["home"]["name"])} – {H(f["teams"]["away"]["name"])} '
@@ -3299,6 +3337,24 @@ def pre_detail_page(bank):
         return
     st.session_state["pre_fid"] = f["fixture"]["id"]
     pre_analysis(f, bank, d.get("tag", ""))
+    star_button(f["fixture"]["id"], f"pdt_star_{f['fixture']['id']}", fixture=f)
+    try:
+        books = prematch_odds(f["fixture"]["id"])
+        q, _ = pick_pre(books)
+        q.update({"HT_" + k: v for k, v in pick_pre_ht(books)[0].items()})
+        for bk in books:   # Doppelte Chance + Beide treffen (beste Quote)
+            for bet in bk.get("bets", []):
+                nm = norm(bet.get("name", ""))
+                for v in bet.get("values", []):
+                    val, qq = norm(v.get("value", "")), fnum(v.get("odd"))
+                    key = ({"home/draw": "DC1X", "draw/away": "DCX2", "home/away": "DC12"}.get(val) if nm == "double chance" else
+                           {"yes": "BTTSY", "no": "BTTSN"}.get(val) if nm == "both teams score" else
+                           ({"over 1.5": "O1.5", "under 1.5": "U1.5", "over 3.5": "O3.5", "under 3.5": "U3.5"}.get(val) if nm == "goals over/under" else None))
+                    if key and qq and qq > q.get(key, 0):
+                        q[key] = qq
+    except Exception:
+        q = {}
+    bet_form(f, 0, 0, 0, q, bank, live=False, first_half=True)
 
 
 # ---------------- ⏱️ 1. Halbzeit: Vorab-Quote vs. Live-Quote ----------------
@@ -4189,6 +4245,312 @@ def bb_pre_body():
             if st.button(f'{g["date"][11:16]}  {g["teams"]["home"]["name"]} – {g["teams"]["away"]["name"]}', key=f"bb_popen_{g['id']}", use_container_width=True):
                 st.session_state["bb_detail"] = {"g": g}
                 st.rerun()
+
+
+# ======================= 📒 WETT-TAGEBUCH + ⭐ VERFOLGEN =======================
+# Speicher: privates GitHub-Repo (GITHUB_TOKEN + DATA_REPO in den Secrets), sonst nur bis zum App-Neustart.
+STORE_PATH = "wetten.json"
+
+
+@st.cache_resource
+def _mem_store():
+    return {"data": {"bets": [], "follow": [], "follow_info": {}}, "sha": None, "loaded": False}
+
+
+def _gh_headers():
+    return {"Authorization": f"Bearer {GH_TOKEN}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+
+
+def store_get():
+    ms = _mem_store()
+    if not ms["loaded"]:
+        ms["loaded"] = True
+        if GH_TOKEN and DATA_REPO:
+            try:
+                r = requests.get(f"https://api.github.com/repos/{DATA_REPO}/contents/{STORE_PATH}", headers=_gh_headers(), timeout=15)
+                if r.status_code == 200:
+                    import base64
+                    js = r.json()
+                    data = json.loads(base64.b64decode(js["content"]).decode("utf-8"))
+                    data.setdefault("bets", [])
+                    data.setdefault("follow", [])
+                    data.setdefault("follow_info", {})
+                    ms["data"], ms["sha"] = data, js.get("sha")
+                    ms["err"] = None
+                elif r.status_code != 404:
+                    ms["err"] = f"GitHub {r.status_code}: {r.text[:120]}"
+            except Exception as e:
+                ms["err"] = str(e)
+    return ms["data"]
+
+
+def store_save():
+    ms = _mem_store()
+    if not (GH_TOKEN and DATA_REPO):
+        return False
+    import base64
+    body = {"message": f"Wetten {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')}",
+            "content": base64.b64encode(json.dumps(ms["data"], ensure_ascii=False, indent=1).encode("utf-8")).decode("ascii")}
+    if ms.get("sha"):
+        body["sha"] = ms["sha"]
+    try:
+        r = requests.put(f"https://api.github.com/repos/{DATA_REPO}/contents/{STORE_PATH}", headers=_gh_headers(), json=body, timeout=20)
+        if r.status_code in (200, 201):
+            ms["sha"] = r.json().get("content", {}).get("sha")
+            ms["err"] = None
+            return True
+        if r.status_code == 409:   # jemand anderes hat gespeichert -> neu laden und nochmal
+            ms["loaded"] = False
+        ms["err"] = f"Speichern fehlgeschlagen: GitHub {r.status_code}"
+    except Exception as e:
+        ms["err"] = str(e)
+    return False
+
+
+def star_button(fid, key, fixture=None):
+    data = store_get()
+    on = fid in data["follow"]
+    if st.button("⭐ Verfolgt" if on else "☆ Verfolgen", key=key, use_container_width=True):
+        if on:
+            data["follow"] = [x for x in data["follow"] if x != fid]
+            data["follow_info"].pop(str(fid), None)
+        else:
+            data["follow"].append(fid)
+            if fixture:
+                data["follow_info"][str(fid)] = {"home": fixture["teams"]["home"]["name"], "away": fixture["teams"]["away"]["name"],
+                                                 "kickoff": fixture["fixture"].get("date", ""), "league": fixture["league"].get("name", "")}
+        store_save()
+        st.rerun()
+
+
+def _mk_options(minute, gh, ga, live, first_half, home, away):
+    g = gh + ga
+    opts = [("1X2:1", f"Sieg {home}"), ("1X2:X", "Unentschieden"), ("1X2:2", f"Sieg {away}"),
+            ("DC:1X", "Doppelte Chance 1X"), ("DC:X2", "Doppelte Chance X2"), ("DC:12", "Doppelte Chance 12")]
+    lines = sorted({g + 0.5, g + 1.5, 2.5} if live else {1.5, 2.5, 3.5})
+    for ln in lines:
+        opts += [(f"OU:O:{ln}", f"Über {de(ln, 1)} Tore"), (f"OU:U:{ln}", f"Unter {de(ln, 1)} Tore")]
+    opts += [("BTTS:Y", "Beide treffen: Ja"), ("BTTS:N", "Beide treffen: Nein")]
+    if live:
+        opts += [("NG:1", f"Nächstes Tor {home}"), ("NG:0", "Kein Tor mehr"), ("NG:2", f"Nächstes Tor {away}")]
+    if first_half:
+        opts += [("HT1X2:1", f"1. HZ Sieg {home}"), ("HT1X2:X", "1. HZ Unentschieden"), ("HT1X2:2", f"1. HZ Sieg {away}"),
+                 ("HTOU:O:0.5", "1. HZ Über 0,5"), ("HTOU:U:0.5", "1. HZ Unter 0,5"), ("HTOU:O:1.5", "1. HZ Über 1,5"), ("HTOU:U:1.5", "1. HZ Unter 1,5")]
+    return opts
+
+
+def _default_q(code, q):
+    m = {"1X2:1": "1", "1X2:X": "X", "1X2:2": "2", "NG:1": "NG1", "NG:0": "NG0", "NG:2": "NG2", "BTTS:Y": "BTTSY", "BTTS:N": "BTTSN",
+         "DC:1X": "DC1X", "DC:X2": "DCX2", "DC:12": "DC12", "HT1X2:1": "HT_H1", "HT1X2:X": "HT_HX", "HT1X2:2": "HT_H2"}
+    if code in m:
+        return q.get(m[code])
+    p = code.split(":")
+    if p[0] == "OU":
+        return q.get(("O" if p[1] == "O" else "U") + p[2])
+    if p[0] == "HTOU":
+        return q.get(f"HT_H{'O' if p[1] == 'O' else 'U'}{p[2]}")
+    return None
+
+
+def bet_form(f, minute, gh, ga, quotes, bank, live=True, first_half=False):
+    fid = f["fixture"]["id"]
+    home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
+    with st.expander("💾 Wette speichern", expanded=False):
+        opts = _mk_options(minute, gh, ga, live, first_half, home, away)
+        labels = {c: l for c, l in opts}
+        code = st.selectbox("Wette", [c for c, _ in opts], format_func=lambda c: labels[c], key=f"bf_m_{fid}")
+        dq = _default_q(code, quotes) or 1.80
+        with st.form(key=f"bf_form_{fid}_{code}"):
+            c1, c2 = st.columns(2)
+            with c1:
+                q = st.number_input("Deine Quote", min_value=1.01, max_value=100.0, value=float(round(dq, 2)), step=0.01, format="%.2f")
+            with c2:
+                stake = st.number_input("Einsatz €", min_value=0.1, max_value=100000.0, value=float(max(bank_stake("go", bank), 0.1)), step=0.5, format="%.2f")
+            book = st.text_input("Buchmacher (optional)", value="Betano")
+            ok = st.form_submit_button("💾 Speichern", use_container_width=True, type="primary")
+        if ok:
+            data = store_get()
+            data["bets"].append({
+                "id": f"{fid}-{__import__('uuid').uuid4().hex[:8]}", "fid": fid, "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "home": home, "away": away, "hid": f["teams"]["home"]["id"], "league": f["league"].get("name", ""), "kickoff": f["fixture"].get("date", ""),
+                "code": code, "label": labels[code], "q": q, "stake": stake, "book": book, "live": live, "minute": minute,
+                "score_at": [gh, ga], "status": "offen", "result": None})
+            if fid not in data["follow"]:
+                data["follow"].append(fid)
+            saved = store_save()
+            st.success(f"Gespeichert: {labels[code]} @ {de(q)} · {de(stake)} €" + ("" if saved else " (nur bis zum App-Neustart – siehe Reiter 📒 Wetten)"))
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fixture_by_id(fid):
+    r = af_get("/fixtures", id=fid)
+    return r[0] if r else None
+
+
+def _goal_events(fx):
+    ev = [e for e in (fx.get("events") or []) if e.get("type") == "Goal" and "missed" not in norm(e.get("detail", ""))]
+    ev = [e for e in ev if ((e.get("time") or {}).get("elapsed") or 0) <= 90]   # nur reguläre Spielzeit
+    return sorted(ev, key=lambda e: (((e.get("time") or {}).get("elapsed") or 0), ((e.get("time") or {}).get("extra") or 0)))
+
+
+def evaluate_bet(b, fx):
+    """-> ('gewonnen'|'verloren'|'zurück'|'offen', Text, ist_vorläufig)"""
+    short = (fx.get("fixture", {}).get("status") or {}).get("short", "")
+    final = short in ("FT", "AET", "PEN")
+    if short in ("PST", "CANC", "ABD", "AWD", "WO"):
+        return "zurück", f"Spiel {short} – Einsatz zurück", False
+    sc = fx.get("score") or {}
+    ft = sc.get("fulltime") or {}
+    if final and ft.get("home") is not None:
+        h, a = ft["home"], ft["away"]
+    else:
+        h, a = (fx.get("goals") or {}).get("home") or 0, (fx.get("goals") or {}).get("away") or 0
+    ht = sc.get("halftime") or {}
+    hth, hta = ht.get("home"), ht.get("away")
+    ht_done = hth is not None and short not in ("1H", "NS")
+    p = b["code"].split(":")
+    kind = p[0]
+    res = None
+    if kind == "1X2":
+        res = {"1": h > a, "X": h == a, "2": a > h}[p[1]]
+    elif kind == "DC":
+        res = {"1X": h >= a, "X2": a >= h, "12": h != a}[p[1]]
+    elif kind == "OU":
+        ln = float(p[2])
+        if p[1] == "O" and h + a > ln:
+            return "gewonnen", f"{h}:{a} – Über {de(ln, 1)} schon sicher", not final
+        if p[1] == "U" and h + a > ln:
+            return "verloren", f"{h}:{a} – Unter {de(ln, 1)} geplatzt", not final
+        res = (h + a > ln) if p[1] == "O" else (h + a < ln)
+    elif kind == "BTTS":
+        both = h > 0 and a > 0
+        if both:
+            return ("gewonnen" if p[1] == "Y" else "verloren"), f"{h}:{a} – beide haben getroffen", not final
+        res = (not both) if p[1] == "N" else False
+    elif kind == "NG":
+        n = sum(b.get("score_at") or [0, 0])
+        goals = _goal_events(fx)
+        if len(goals) > n:
+            team = "1" if (goals[n].get("team") or {}).get("id") == b.get("hid") else "2"
+            mn = (goals[n].get("time") or {}).get("elapsed")
+            return ("gewonnen" if p[1] == team else "verloren"), f"nächstes Tor in Minute {mn} durch {'Heim' if team == '1' else 'Auswärts'}", False
+        res = p[1] == "0"
+    elif kind in ("HT1X2", "HTOU"):
+        if hth is None:
+            return "offen", "1. Halbzeit läuft noch", True
+        if kind == "HT1X2":
+            res = {"1": hth > hta, "X": hth == hta, "2": hta > hth}[p[1]]
+        else:
+            ln = float(p[2])
+            res = (hth + hta > ln) if p[1] == "O" else (hth + hta < ln)
+        return ("gewonnen" if res else "verloren"), f"Halbzeit {hth}:{hta}", not ht_done
+    if final:
+        return ("gewonnen" if res else "verloren"), f"Endstand {h}:{a}", False
+    if short in ("NS", "TBD", ""):
+        return "offen", "noch nicht angepfiffen", True
+    el = (fx.get("fixture", {}).get("status") or {}).get("elapsed") or 0
+    return "offen", f"läuft ({el}', {h}:{a}) – würde gerade {'gewinnen' if res else 'verlieren'}", True
+
+
+def settle_open_bets():
+    data = store_get()
+    changed = False
+    for b in data["bets"]:
+        if b["status"] != "offen":
+            continue
+        try:
+            fx = fixture_by_id(b["fid"])
+        except Exception:
+            continue
+        if not fx:
+            continue
+        stt, txt, prov = evaluate_bet(b, fx)
+        b["now"] = txt
+        if not prov and stt != "offen":
+            b["status"], b["result"] = stt, txt
+            b["settled"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            changed = True
+    if changed:
+        store_save()
+    return changed
+
+
+def _profit(b):
+    return b["stake"] * (b["q"] - 1) if b["status"] == "gewonnen" else -b["stake"] if b["status"] == "verloren" else 0.0
+
+
+def bets_tab(bank):
+    data = store_get()
+    ms = _mem_store()
+    if not (GH_TOKEN and DATA_REPO):
+        st.markdown('<div class="wr-status bad">⚠️ Wetten und Sterne werden gerade nur bis zum nächsten App-Neustart gespeichert. '
+                    'Für dauerhaftes Speichern: <b>GITHUB_TOKEN</b> und <b>DATA_REPO</b> in den Secrets eintragen (Anleitung im Chat).</div>', unsafe_allow_html=True)
+    elif ms.get("err"):
+        st.markdown(f'<div class="wr-status bad">Speicher-Problem: {H(ms["err"])}</div>', unsafe_allow_html=True)
+    bets = data["bets"]
+    if bets and st.button("🔄 Ergebnisse prüfen", key="bets_refresh", use_container_width=True):
+        fixture_by_id.clear()
+    if any(b["status"] == "offen" for b in bets):
+        with st.spinner("Prüfe offene Wetten …"):
+            settle_open_bets()
+    done = [b for b in bets if b["status"] in ("gewonnen", "verloren")]
+    won = sum(1 for b in done if b["status"] == "gewonnen")
+    profit = sum(_profit(b) for b in bets)
+    staked = sum(b["stake"] for b in done)
+    hit = won / len(done) * 100 if done else 0
+    roi = profit / staked * 100 if staked else 0
+    st.markdown('<div class="wr-card"><div class="wr-kpis">'
+                f'<div><span>Wetten</span><b>{len(bets)}</b></div>'
+                f'<div><span>Treffer</span><b>{won}/{len(done)} ({de(hit, 0)} %)</b></div>'
+                f'<div><span>Gewinn</span><b style="color:{"var(--good)" if profit >= 0 else "var(--bad)"}">{"+" if profit >= 0 else ""}{de(profit)} €</b></div>'
+                f'<div><span>Rendite (ROI)</span><b>{"+" if roi >= 0 else ""}{de(roi, 1)} %</b></div>'
+                '</div><p class="wr-small" style="margin:6px 0 0">Ziel laut Plan: ca. 60 % Treffer. Aussagekräftig erst ab ca. 50 Wetten.</p></div>', unsafe_allow_html=True)
+    # verfolgte Spiele
+    fol = data["follow"]
+    if fol:
+        names = []
+        for fid in fol:
+            info = data["follow_info"].get(str(fid)) or next(({"home": b["home"], "away": b["away"]} for b in bets if b["fid"] == fid), None)
+            names.append((fid, f'{info["home"]} – {info["away"]}' if info else f"Spiel {fid}"))
+        st.markdown('<div class="wr-h2">⭐ Verfolgte Spiele</div>', unsafe_allow_html=True)
+        for fid, nm in names:
+            c1, c2 = st.columns([3, 1])
+            c1.markdown(f'<p style="margin:8px 0">⭐ {H(nm)}</p>', unsafe_allow_html=True)
+            if c2.button("Entfernen", key=f"unf_{fid}"):
+                data["follow"] = [x for x in data["follow"] if x != fid]
+                data["follow_info"].pop(str(fid), None)
+                store_save()
+                st.rerun()
+    if not bets:
+        st.markdown('<div class="wr-card"><b>Noch keine Wetten gespeichert.</b><p class="wr-small">Spiel öffnen → „💾 Wette speichern“. '
+                    'Die App prüft danach automatisch, ob die Wette aufgegangen ist.</p></div>', unsafe_allow_html=True)
+        return
+    icon = {"offen": "⏳", "gewonnen": "✅", "verloren": "❌", "zurück": "↩️"}
+    lvl = {"offen": "small", "gewonnen": "go", "verloren": "no", "zurück": "small"}
+    for sec, sel in (("⏳ Offen", [b for b in bets if b["status"] == "offen"]), ("Abgerechnet", [b for b in bets if b["status"] != "offen"])):
+        if not sel:
+            continue
+        st.markdown(f'<div class="wr-h2">{sec} ({len(sel)})</div>', unsafe_allow_html=True)
+        for b in sorted(sel, key=lambda b: b["created"], reverse=True):
+            pr = _profit(b)
+            when = (b.get("kickoff") or "")[:16].replace("T", " ")
+            st.markdown(
+                f'<div class="wr-tip {lvl[b["status"]]}"><h4><span class="wr-amp {lvl[b["status"]]}">{icon[b["status"]]} {b["status"]}</span>'
+                f'{H(b["home"])} – {H(b["away"])}: <b>{H(b["label"])}</b></h4>'
+                f'<div class="wr-q">{de(b["q"])}<small>{H(b.get("book") or "Quote")}</small></div>'
+                '<div class="wr-chips">'
+                f'<div><span>Einsatz</span><b>{de(b["stake"])} €</b></div>'
+                f'<div><span>{"Gewinn" if b["status"] != "offen" else "Möglicher Gewinn"}</span><b>{("+" if pr >= 0 else "") + de(pr) if b["status"] != "offen" else "+" + de(b["stake"] * (b["q"] - 1))} €</b></div>'
+                f'<div><span>Gesetzt</span><b>{"live " + str(b.get("minute")) + chr(39) if b.get("live") else "vorab"}</b></div></div>'
+                f'<div class="wr-small" style="grid-column:1/-1">{H(b.get("result") or b.get("now") or "")} · {H(b.get("league", ""))} · {H(when)}</div></div>',
+                unsafe_allow_html=True)
+            if st.button("🗑️ Löschen", key=f"del_{b['id']}"):
+                data["bets"] = [x for x in data["bets"] if x["id"] != b["id"]]
+                store_save()
+                st.rerun()
+    csv = "Datum;Spiel;Wette;Quote;Einsatz;Status;Gewinn;Ergebnis\n" + "\n".join(
+        f'{b["created"][:10]};{b["home"]} - {b["away"]};{b["label"]};{de(b["q"])};{de(b["stake"])};{b["status"]};{de(_profit(b))};{b.get("result") or ""}' for b in bets)
+    st.download_button("⬇️ Als Tabelle (CSV) herunterladen", csv.encode("utf-8-sig"), file_name="wetten.csv", mime="text/csv", use_container_width=True)
 
 
 ui()
