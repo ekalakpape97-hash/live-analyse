@@ -568,6 +568,62 @@ header[data-testid="stHeader"],[data-testid="stToolbar"],#MainMenu,footer{displa
 .lg-feat span{font-size:.8rem;font-weight:600;padding:6px 10px;border-radius:999px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.14);color:#F6EEE6}
 .lg-form-title{font-family:var(--d);font-weight:700;font-size:1.35rem;color:var(--ink);margin:22px auto 2px;max-width:440px}
 .lg-hint{max-width:440px;margin:10px auto 0;text-align:center;color:var(--mut);font-size:.8rem}
+/* --- App-Kopf --- */
+.ap-head{display:flex;align-items:center;gap:12px;background:linear-gradient(160deg,#1B1410 0%,#2E1D12 60%,#5A2A10 100%);color:#F6EEE6;
+ border-radius:18px;padding:14px 16px;margin:.2rem 0 12px;box-shadow:0 10px 26px rgba(34,26,20,.22)}
+.ap-head .t{font-family:var(--d);font-weight:700;font-size:1.65rem;line-height:1}
+.ap-head .s{color:#D9C9BA;font-size:.82rem;margin-top:3px}
+.ap-head .r{margin-left:auto;text-align:right;font-size:.78rem;color:#D9C9BA}
+.ap-head .r b{display:block;font-family:var(--d);font-size:1.25rem;color:#fff}
+.ap-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#3DDC84;margin-right:5px;box-shadow:0 0 0 3px rgba(61,220,132,.25)}
+/* --- Segment-Schalter (Radio) --- */
+div[data-testid="stRadio"] div[role="radiogroup"]{display:flex;flex-wrap:nowrap;gap:4px;background:#fff;border:1px solid var(--line);border-radius:14px;padding:4px;width:100%}
+div[data-testid="stRadio"] div[role="radiogroup"]>label{flex:1;justify-content:center;margin:0!important;padding:9px 6px;border-radius:10px;cursor:pointer;min-height:40px}
+div[data-testid="stRadio"] div[role="radiogroup"]>label>div:first-child{display:none!important}
+div[data-testid="stRadio"] div[role="radiogroup"]>label p{font-weight:600;font-size:.95rem;color:var(--mut);margin:0;white-space:nowrap}
+div[data-testid="stRadio"] div[role="radiogroup"]>label:has(input:checked){background:var(--ink)}
+div[data-testid="stRadio"] div[role="radiogroup"]>label:has(input:checked) p{color:#fff}
+/* Segment-Schalter (neuere Streamlit-Version) */
+[data-testid="stRadio"],[data-testid="stRadio"]>div{width:100%!important}
+[data-testid="stRadioGroup"]{display:flex!important;flex-wrap:nowrap!important;gap:4px!important;background:#fff;border:1px solid var(--line);border-radius:14px;padding:4px;width:100%}
+[data-testid="stRadioGroup"]>div{flex:1;display:flex}
+[data-testid="stRadioOption"]{flex:1;justify-content:center;padding:9px 6px!important;border-radius:10px;cursor:pointer;min-height:40px;margin:0!important}
+[data-testid="stRadioOption"]>div>div:first-child:not([data-testid]){display:none!important}
+[data-testid="stRadioOption"] p{font-weight:600;font-size:.95rem;color:var(--mut);margin:0;white-space:nowrap}
+[data-testid="stRadioOption"][data-selected="true"]{background:var(--ink)}
+[data-testid="stRadioOption"][data-selected="true"] p{color:#fff!important}
+[data-testid="stTab"]{padding:9px 14px!important;border-radius:10px!important;white-space:nowrap}
+[data-testid="stTab"] p{font-size:.95rem!important;font-weight:600!important;color:var(--mut)}
+[data-testid="stTab"][aria-selected="true"]{background:var(--acc)!important}
+[data-testid="stTab"][aria-selected="true"] p{color:#fff!important}
+.stTabs [role="tablist"]{gap:4px!important;background:#fff;border:1px solid var(--line)!important;border-radius:14px;padding:4px!important;overflow-x:auto;border-bottom:1px solid var(--line)!important}
+.react-aria-SelectionIndicator{display:none!important}
+/* --- Reiter --- */
+.stTabs [data-baseweb="tab-list"]{gap:4px;background:#fff;border:1px solid var(--line);border-radius:14px;padding:4px;overflow-x:auto}
+.stTabs [data-baseweb="tab"]{height:auto;padding:9px 12px;border-radius:10px;white-space:nowrap}
+.stTabs [data-baseweb="tab"] p{font-family:"Barlow",sans-serif!important;font-size:.95rem!important;font-weight:600!important;color:var(--mut)}
+.stTabs [aria-selected="true"]{background:var(--acc)}
+.stTabs [aria-selected="true"] p{color:#fff!important}
+.stTabs [data-baseweb="tab-highlight"],.stTabs [data-baseweb="tab-border"]{display:none}
+/* --- Spalten auch am Handy nebeneinander --- */
+[data-testid="stHorizontalBlock"]{flex-wrap:nowrap!important;gap:.6rem!important}
+[data-testid="stHorizontalBlock"]>div{min-width:0!important}
+/* --- Ausklapper, Auswahl, Buttons --- */
+[data-testid="stExpander"] details{background:#fff;border:1px solid var(--line)!important;border-radius:14px}
+[data-testid="stExpander"] summary p{font-weight:600}
+div[data-baseweb="select"]>div{background:#fff!important;border-radius:12px!important;border-color:var(--line)!important;min-height:46px}
+.stButton>button:not([kind="primary"]){background:#fff;border:1px solid var(--line);border-radius:12px;font-weight:600;color:var(--ink);min-height:44px}
+.stButton>button:not([kind="primary"]):hover{border-color:var(--acc);color:var(--acc)}
+[data-testid="stWidgetLabel"] p{font-size:.8rem!important;text-transform:uppercase;letter-spacing:.06em;color:var(--mut)!important;font-weight:600}
+.wr-card{box-shadow:0 2px 10px rgba(34,26,20,.05)}
+/* --- Leerer Zustand --- */
+.es{background:#fff;border:1px solid var(--line);border-radius:16px;padding:26px 18px;text-align:center;margin:12px 0}
+.es .i{width:64px;height:64px;border-radius:50%;background:var(--midbg);display:grid;place-items:center;margin:0 auto 10px;font-size:30px}
+.es .t{font-family:var(--d);font-weight:700;font-size:1.4rem;color:var(--ink)}
+.es .x{color:var(--mut);font-size:.92rem;margin-top:4px}
+.ko{display:flex;gap:10px;align-items:center;padding:9px 0;border-top:1px solid var(--line)}
+.ko .tm{font-family:var(--d);font-weight:700;font-size:1.05rem;min-width:46px;color:var(--acc)}
+.ko .lg{font-size:.78rem;color:var(--mut)}
 div[data-testid="stForm"]{max-width:440px;margin:0 auto;background:var(--card);border:1px solid var(--line)!important;border-radius:16px;padding:18px 18px 10px}
 div[data-testid="stForm"] .stButton>button,div[data-testid="stFormSubmitButton"]>button{background:var(--acc)!important;border-color:var(--acc)!important;color:#fff!important;
  font-weight:700;font-size:1.05rem;min-height:50px;border-radius:12px;width:100%}
@@ -825,9 +881,15 @@ def ui():
     if PASSWORT and st.session_state.get("ok") is not True:
         login_screen()
         st.stop()
-    st.markdown(f'<div style="display:flex;align-items:center;gap:12px;margin:.2rem 0 .6rem"><div class="lg-badge" style="width:44px;height:44px;border-radius:12px">{LOGO_SVG}</div>'
-                '<div><div class="wr-title" style="margin:0;font-size:2rem">Live-Analyse</div>'
-                '<div class="wr-lead" style="margin:0">Statistik · Quoten · Ampel nach deinen Regeln</div></div></div>', unsafe_allow_html=True)
+    try:
+        from zoneinfo import ZoneInfo
+        _now = datetime.now(ZoneInfo("Europe/Berlin"))
+    except Exception:
+        _now = datetime.now()
+    _wd = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"][_now.weekday()]
+    st.markdown(f'<div class="ap-head"><div class="lg-badge" style="width:44px;height:44px;border-radius:12px">{LOGO_SVG}</div>'
+                '<div><div class="t">Live-Analyse</div><div class="s">Statistik · Quoten · Ampel nach deinen Regeln</div></div>'
+                f'<div class="r"><b>{_now.strftime("%H:%M")}</b><span class="ap-dot"></span>{_wd}, {_now.strftime("%d.%m.")}</div></div>', unsafe_allow_html=True)
     if not AF_KEY:
         st.error("APIFOOTBALL_KEY fehlt – in den Secrets eintragen.")
         st.stop()
@@ -857,7 +919,7 @@ def ui():
         pre_detail_page(bank)
         return
 
-    tab_live, tab_fit, tab_pre, tab_bets = st.tabs(["🔴 Live", "✅ Passt", "📅 Vor dem Spiel", "📒 Wetten"])
+    tab_live, tab_fit, tab_pre, tab_bets = st.tabs(["● Live", "✓ Passt", "Vorab", "Wetten"])
     with tab_bets:
         bets_tab(bank)
     with tab_live:
@@ -2235,18 +2297,22 @@ def overview_body():
     except Exception:
         now = ""
     if not sel:
-        st.markdown(f'<div class="wr-card"><b>Gerade keine Live-Spiele in den Top-Ligen</b> ({len(fx)} Spiele weltweit live).'
-                    '<p class="wr-small">Schalter „Alle Ligen“ einschalten oder unten die nächsten Spiele ansehen.</p></div>', unsafe_allow_html=True)
+        if fx:
+            txt_t, txt_x = "Gerade kein Top-Liga-Spiel live", f"{len(fx)} Spiele laufen weltweit – „Alle Ligen“ einschalten, um sie zu sehen."
+        else:
+            txt_t, txt_x = "Gerade läuft kein Spiel", "Die Übersicht prüft automatisch alle 2 Minuten. Die nächsten Anstoßzeiten stehen unten."
         try:
-            day = [f for f in fixtures_by_date(berlin_today(0)) if f["fixture"]["status"].get("short") in ("NS", "TBD") and f["league"]["id"] in TOP_LIGEN]
+            day = [f for f in fixtures_by_date(berlin_today(0)) if f["fixture"]["status"].get("short") in ("NS", "TBD")]
         except Exception:
             day = []
-        if day:
-            day.sort(key=lambda f: f["fixture"]["date"])
-            st.markdown('<div class="wr-h2">Heute noch</div><div class="wr-card">' + "".join(
-                f'<p style="margin:4px 0"><b>{H(f["fixture"]["date"][11:16])}</b> {H(f["teams"]["home"]["name"])} – {H(f["teams"]["away"]["name"])} '
-                f'<span class="wr-small">· {H(f["league"]["name"])}</span></p>' for f in day[:15]) + '<p class="wr-small">Vorab-Analyse: Reiter 📅 Heute.</p></div>',
-                unsafe_allow_html=True)
+        top = [f for f in day if f["league"]["id"] in TOP_LIGEN]
+        nxt = sorted(top or day, key=lambda f: (f["fixture"]["date"], f["league"]["id"] not in TOP_LIGEN))[:12]
+        st.markdown(f'<div class="es"><div class="i">⚽</div><div class="t">{H(txt_t)}</div><div class="x">{H(txt_x)}</div></div>', unsafe_allow_html=True)
+        if nxt:
+            st.markdown('<div class="wr-h2">Nächste Anstöße heute</div><div class="wr-card" style="padding:6px 16px">' + "".join(
+                f'<div class="ko"><span class="tm">{H(f["fixture"]["date"][11:16])}</span><div><b>{H(f["teams"]["home"]["name"])} – {H(f["teams"]["away"]["name"])}</b>'
+                f'<div class="lg">{H(f["league"].get("country", ""))} · {H(f["league"]["name"])}</div></div></div>' for f in nxt)
+                + '</div><p class="wr-small">Vorab-Analyse mit Quoten: Reiter „📅 Vor dem Spiel“.</p>', unsafe_allow_html=True)
         return
     rows = []
     for f in sel:
