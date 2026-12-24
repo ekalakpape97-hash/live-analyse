@@ -4419,7 +4419,145 @@ def bb_model(g, prior_margin=0.0, prior_total=None):
         rate = base_rate
     proj = cur + rate * rem
     pace = (cur / el) / base_rate if el >= 4 else 1.0
-    return {**s_, "lead": lead, "p_home": p_home, "proj": proj, "rem": rem, "pace": pace, "sd_tot": max(17.0 * math.sqrt(frac), 1.0)}
+    return {**s_, "lead": lead, "p_home": p_home, "proj": proj, "rem": rem, "pace": pace, "sd_tot": max((18.0 if nba else 15.0) * math.sqrt(frac), 1.0)}
+
+
+# ---------------- 🏀 Über/Unter Punkte ----------------
+def _phi_inv(p):
+    p = min(max(p, 1e-6), 1 - 1e-6)
+    lo, hi = -8.0, 8.0
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        if _phi(mid) < p:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
+
+def bb_sd_full(g):
+    return 18.0 if bb_qlen(g) == 12 else 15.0     # Streuung der Gesamtpunkte (NBA größer)
+
+
+def bb_totals(books):
+    """Alle Über/Unter-Linien aller Buchmacher -> {linie: {"O": [(q, buchmacher)], "U": [...]}}, Name des Marktes"""
+    by_name = {}
+    for bk in books or []:
+        for bet in bk.get("bets", []):
+            nm = norm(bet.get("name", ""))
+            if nm not in ("over/under", "over/under (incl. overtime)", "total points", "total points (incl. overtime)"):
+                continue
+            for v in bet.get("values", []):
+                mm = re.match(r"(over|under)\s*([\d.]+)", norm(str(v.get("value", ""))))
+                q = fnum(v.get("odd"))
+                if mm and q and q > 1:
+                    ln = float(mm.group(2))
+                    by_name.setdefault(nm, {}).setdefault(ln, {"O": [], "U": []})["O" if mm.group(1) == "over" else "U"].append((q, bk.get("name", "?")))
+    if not by_name:
+        return {}, ""
+    nm = max(by_name, key=lambda k: sum(len(d["O"]) + len(d["U"]) for d in by_name[k].values()))
+    return by_name[nm], ("inkl. Verlängerung" if "overtime" in nm else "")
+
+
+def bb_fair_total(lines):
+    """Faire Gesamtpunkte (Median) aus der Hauptlinie: Pinnacle bevorzugt, sonst Schnitt aller Buchmacher."""
+    import statistics
+    ests = []
+    pin = None
+    for ln, d in lines.items():
+        ob, ub = dict((b, q) for q, b in d["O"]), dict((b, q) for q, b in d["U"])
+        for b in set(ob) & set(ub):
+            s_ = 1 / ob[b] + 1 / ub[b]
+            if not 1.0 < s_ < 1.2:
+                continue
+            po = (1 / ob[b]) / s_
+            if 0.35 <= po <= 0.65:      # nur Linien nahe der Mitte sind verlässlich
+                ests.append((ln, po, b))
+                if "pinnacle" in norm(b) and (pin is None or abs(po - 0.5) < abs(pin[1] - 0.5)):
+                    pin = (ln, po, b)
+    if not ests:
+        return None, None, None
+    if pin:
+        return pin[0], pin[1], "Pinnacle"
+    ln = statistics.median(e[0] for e in ests)
+    near = [e for e in ests if abs(e[0] - ln) < 0.01] or ests
+    return ln, statistics.median(e[1] for e in near), f"Schnitt {len(set(e[2] for e in ests))} Buchmacher"
+
+
+def bb_ou_pre_block(g, books, home, away):
+    lines, ot = bb_totals(books)
+    if not lines:
+        st.markdown('<div class="wr-h2">🏀 Über/Unter Punkte</div><div class="wr-card">Keine Über/Unter-Quoten für dieses Spiel.</div>', unsafe_allow_html=True)
+        return
+    sd = bb_sd_full(g)
+    mline, mpo, src = bb_fair_total(lines)
+    mu = (mline + sd * _phi_inv(mpo)) if mline is not None else None
+    rows, best = "", None
+    show = sorted(lines)
+    if mu is not None:
+        show = sorted([ln for ln in lines if abs(ln - mu) <= 9], key=lambda ln: ln)[:9] or sorted(lines, key=lambda ln: abs(ln - mu))[:5]
+    for ln in show:
+        d = lines[ln]
+        po = 1 - _phi((ln - mu) / sd) if mu is not None else None
+        cells = ""
+        for side, lab in (("O", "Über"), ("U", "Unter")):
+            if not d[side]:
+                cells += f'<div class="wr-small">{lab}: –</div>'
+                continue
+            q, b = max(d[side])
+            p = (po if side == "O" else 1 - po) if po is not None else None
+            val = (p * q - 1) * 100 if p is not None else None
+            ok = Q_MIN <= q <= Q_MAX
+            col = ("var(--mut)" if not (Q_HIDE <= q <= 2.2) or val is None else "var(--good)" if val >= VALUE_MIN
+                   else "var(--bad)" if val < 0 else "inherit")
+            if val is not None and ok and val >= 0 and (best is None or val > best[0]):
+                best = (val, f"{lab} {de(ln, 1)}", q, b, p)
+            cells += (f'<div><b>{lab}</b> <b style="font-size:1.1rem;color:var(--good)">{de(q)}</b> <span class="wr-small">{H(b)}</span><br>'
+                      f'<span class="wr-small">Chance {de(p * 100, 0) + " %" if p is not None else "–"} · Value '
+                      f'<b style="color:{col}">{(("+" if val >= 0 else "") + de(val, 1) + " %") if val is not None else "–"}</b></span></div>')
+        is_main = mline is not None and abs(ln - mline) < 0.01
+        rows += (f'<div style="padding:8px 0;border-top:1px solid var(--line)"><div style="font-weight:700;margin-bottom:3px">Linie {de(ln, 1)}'
+                 f'{" <span class=wr-small>· Hauptlinie</span>" if is_main else ""}</div>'
+                 f'<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">{cells}</div></div>')
+    head = (f'<div>Faire Gesamtpunkte: <b style="font-size:1.25rem">{de(mu, 1)}</b> <span class="wr-small">aus {H(src)}{" · " + ot if ot else ""}</span></div>'
+            if mu is not None else '<div class="wr-small">Keine faire Linie berechenbar (zu wenige Quoten).</div>')
+    if best:
+        L = "go" if best[0] >= VALUE_MIN else "small"
+        tip = (f'<div class="wr-tip {L}" style="margin-top:8px"><h4><span class="wr-amp {L}">{"Value" if L == "go" else "knapp"}</span>{H(best[1])} Punkte</h4>'
+               f'<div class="wr-q">{de(best[2])}<small>{H(best[3])}</small></div>'
+               f'<div class="wr-chips"><div><span>Chance</span><b>{de(best[4] * 100, 0)} %</b></div><div><span>Faire Quote</span><b>{de(1 / best[4])}</b></div>'
+               f'<div><span>Value</span><b>+{de(best[0], 1)} %</b></div></div></div>')
+    else:
+        tip = '<p class="wr-small" style="margin:8px 0 0">Kein Value in deinem Quotenbereich (1,40–1,75) – alle Linien fair bepreist.</p>'
+    st.markdown('<div class="wr-h2">🏀 Über/Unter Punkte</div><div class="wr-card">' + head + tip + rows
+                + '<p class="wr-small" style="margin:6px 0 0">Grün = beste Quote mit Buchmacher. Chance = Normalverteilung um die faire Gesamtpunktzahl '
+                  f'(Streuung ±{de(sd, 0)} Punkte).</p></div>', unsafe_allow_html=True)
+
+
+def bb_ladder(m, step=4, n=2):
+    """Live: Chancen für Linien rund um die Prognose (ohne Quoten-Eingabe)."""
+    c = math.floor(m["proj"]) + 0.5
+    out = []
+    for k in range(-n, n + 1):
+        ln = c + k * step
+        po = 1 - _phi((ln - m["proj"]) / m["sd_tot"])
+        out.append((ln, po))
+    return out
+
+
+def bb_ladder_html(m, full=False):
+    lad = bb_ladder(m, step=3 if full else 5, n=3 if full else 1)
+    if not full:
+        return ('<div class="wr-small" style="margin-top:4px">Über/Unter: ' + " · ".join(
+            f'<b>{de(ln, 1)}</b> Über {de(po * 100, 0)} %' for ln, po in lad) + '</div>')
+    rows = ""
+    for ln, po in lad:
+        pu = 1 - po
+        rows += (f'<div style="display:grid;grid-template-columns:70px 1fr 1fr;gap:6px;padding:6px 0;border-top:1px solid var(--line)">'
+                 f'<b>{de(ln, 1)}</b>'
+                 f'<span>Über <b>{de(po * 100, 0)} %</b><br><span class="wr-small">fair {de(1 / po) if po > 0.01 else "–"} · ab {de(1.05 / po) if po > 0.01 else "–"}</span></span>'
+                 f'<span>Unter <b>{de(pu * 100, 0)} %</b><br><span class="wr-small">fair {de(1 / pu) if pu > 0.01 else "–"} · ab {de(1.05 / pu) if pu > 0.01 else "–"}</span></span></div>')
+    return rows
 
 
 def bb_quarters(g):
@@ -4470,6 +4608,7 @@ def bb_card(g):
             f'<div style="margin-top:8px">🏆 {sieg} · Siegchance {H(home)} {de(m["p_home"] * 100, 0)} % · {H(away)} {de((1 - m["p_home"]) * 100, 0)} %</div>'
             f'<div class="wr-bar" style="margin-top:6px"><i style="width:{m["p_home"] * 100:.1f}%;background:#2E9E5B"></i><i style="width:{(1 - m["p_home"]) * 100:.1f}%;background:#4361EE"></i></div>'
             f'<div style="margin-top:6px">🏀 Punkte-Prognose: <b>{de(m["proj"], 0)}</b> (jetzt {m["hs"] + m["as"]}) · Tempo {pace_w} ({de(m["pace"], 2)}×)</div>'
+            + (bb_ladder_html(m) if m["rem"] > 0 else "")
             + (f'<div style="margin-top:4px">{bb_run(g)}</div>' if bb_run(g) else "")
             + bb_quarters(g) + '</div>')
 
@@ -4581,9 +4720,10 @@ def bb_detail(bank):
     g = fresh
     home, away = g["teams"]["home"]["name"], g["teams"]["away"]["name"]
     try:
-        pre = bb_pick_pre(bb_odds(gid))
+        books = bb_odds(gid)
+        pre = bb_pick_pre(books)
     except Exception:
-        pre = {}
+        books, pre = [], {}
     live = (g.get("status") or {}).get("short") in BB_LIVE
     m = bb_model(g, bb_prior(pre), pre.get("total"))
     if live:
@@ -4594,6 +4734,7 @@ def bb_detail(bank):
     if live:
         bb_live_odds_block(g, m, pre, home, away, bank)
     else:
+        bb_ou_pre_block(g, books, home, away)
         bb_pre_odds_block(pre, home, away)
     if live:
         try:
@@ -4625,16 +4766,12 @@ def bb_pre_odds_block(pre, home, away):
             rows += h_
             if ok and val is not None and val >= VALUE_MIN:
                 tips.append(f"✅ {lab} @ {de(q)} · Value +{de(val, 0)} %")
-    if pre.get("total"):
-        po = (1 / pre["q_over"]) / (1 / pre["q_over"] + 1 / pre["q_under"])
-        for lab, q, p in ((f"Über {de(pre['total'], 1)} Punkte", pre["q_over"], po), (f"Unter {de(pre['total'], 1)} Punkte", pre["q_under"], 1 - po)):
-            rows += _bb_row(lab, q, p, "Hauptlinie")[0]
     info = []
     if pre.get("spread") is not None:
         info.append(f"Handicap: {H(home)} {'+' if pre['spread'] > 0 else ''}{de(pre['spread'], 1)}")
     if pre.get("margin") is not None:
         info.append(f"Marge {de(pre['margin'], 1)} % · faire Quote aus {H(pre.get('src', ''))} · {pre.get('n', 0)} Buchmacher")
-    st.markdown('<div class="wr-h2">💶 Quoten vor dem Spiel</div><div class="wr-card">'
+    st.markdown('<div class="wr-h2">💶 Sieger-Quoten vor dem Spiel</div><div class="wr-card">'
                 + (rows or '<p class="wr-small">Keine Quoten für dieses Spiel.</p>')
                 + "".join(f'<p style="margin:6px 0">{H(t)}</p>' for t in tips)
                 + (f'<p class="wr-small" style="margin:6px 0 0">{" · ".join(info)}</p>' if info else "") + '</div>', unsafe_allow_html=True)
@@ -4652,6 +4789,7 @@ def bb_live_odds_block(g, m, pre, home, away, bank):
                 f'<div>🏆 Sieg {H(home)}: <b>{de(ph * 100, 0)} %</b> → faire Quote <b>{de(1 / ph) if ph > 0.01 else "–"}</b> · Mindestquote {de(1.05 / ph) if ph > 0.01 else "–"}</div>'
                 f'<div>🏆 Sieg {H(away)}: <b>{de((1 - ph) * 100, 0)} %</b> → faire Quote <b>{de(1 / (1 - ph)) if ph < 0.99 else "–"}</b> · Mindestquote {de(1.05 / (1 - ph)) if ph < 0.99 else "–"}</div>'
                 f'<div style="margin-top:6px">🏀 Punkte-Prognose <b>{de(m["proj"], 0)}</b> (80 % zwischen {de(lo, 0)} und {de(hi, 0)})</div>'
+                f'<div style="margin-top:8px;font-weight:700">Über/Unter-Linien (Chance · faire Quote · ab = Mindestquote)</div>' + bb_ladder_html(m, full=True) +
                 f'<p class="wr-small" style="margin:6px 0 0">API-Basketball liefert keine Live-Quoten. Unten Live-Linie und Quoten aus deiner App eintippen – dann rechnet die App den Value{vor}.</p></div>',
                 unsafe_allow_html=True)
     c1, c2 = st.columns(2)
@@ -4690,6 +4828,7 @@ def basketball_ui(bank):
             st.toggle("Alle Ligen", value=True, key="bb_alle")
         with c2:
             auto = st.toggle("Auto alle 2 Min.", value=True, key="bb_auto")
+        st.selectbox("Filter", ["Alle Spiele", "🔥 Über-Kandidaten (schnelles Tempo)", "🧊 Unter-Kandidaten (langsames Tempo)"], key="bb_filter")
         frag = getattr(st, "fragment", None)
         if auto and frag:
             frag(run_every=120)(bb_live_body)()
@@ -4712,6 +4851,12 @@ def bb_live_body():
     live = [g for g in games if (g.get("status") or {}).get("short") in BB_LIVE]
     if not st.session_state.get("bb_alle", True):
         live = [g for g in live if g["league"].get("id") in BB_TOP]
+    flt = st.session_state.get("bb_filter", "Alle Spiele")
+    if flt != "Alle Spiele":
+        def pace(g):
+            m_ = bb_model(g)
+            return m_["pace"] if m_["el"] >= 6 else 1.0
+        live = [g for g in live if (pace(g) >= 1.06 if flt.startswith("🔥") else pace(g) <= 0.94)]
     st.markdown(f'<p class="wr-small">{len(live)} Spiele live · 1 Abfrage pro Aktualisierung · API-Basketball übrig heute: {H(st.session_state.get("bb_left", "?"))}</p>',
                 unsafe_allow_html=True)
     if not live:
