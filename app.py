@@ -4801,6 +4801,84 @@ def evaluate_bet(b, fx):
     return "offen", f"läuft ({el}', {h}:{a}) – würde gerade {'gewinnen' if res else 'verlieren'}", True
 
 
+# ---------------- CLV (Closing Line Value): deine Quote vs. Schlussquote vor Anpfiff ----------------
+def _clv_group(code):
+    """-> (Markt-Prüfer(name), {value_norm: code_teil}, gesuchter Wert) für Vorab-Quoten von API-Football."""
+    p = code.split(":")
+    k = p[0]
+    if k == "1X2":
+        return (lambda n: n == "match winner"), {"home": "1", "draw": "X", "away": "2"}, p[1]
+    if k == "DC":
+        return (lambda n: n == "double chance"), {"home/draw": "1X", "draw/away": "X2", "home/away": "12"}, p[1]
+    if k == "BTTS":
+        return (lambda n: n == "both teams score"), {"yes": "Y", "no": "N"}, p[1]
+    if k == "OU":
+        ln = p[2]
+        return (lambda n: n == "goals over/under"), {f"over {ln}": "O", f"under {ln}": "U"}, p[1]
+    if k == "HT1X2":
+        return (lambda n: n == "first half winner"), {"home": "1", "draw": "X", "away": "2"}, p[1]
+    if k == "HTOU":
+        ln = p[2]
+        return (lambda n: n == "goals over/under first half"), {f"over {ln}": "O", f"under {ln}": "U"}, p[1]
+    return None
+
+
+def closing_quote(books, code):
+    """Schlussquote: Pinnacle (fair, ohne Marge) – sonst Median aller Buchmacher (fair). -> (quote_roh, quote_fair, quelle) oder None"""
+    import statistics
+    g = _clv_group(code)
+    if not g or not books:
+        return None
+    is_mk, vmap, want = g
+    rows = []
+    for bk in books:
+        for bet in bk.get("bets", []):
+            if not is_mk(norm(bet.get("name", ""))):
+                continue
+            sel = {}
+            for v in bet.get("values", []):
+                key, q = vmap.get(norm(str(v.get("value", "")))), fnum(v.get("odd"))
+                if key and q and q > 1:
+                    sel[key] = q
+            if want in sel and len(sel) == len(set(vmap.values())):
+                s_ = sum(1 / q for q in sel.values())
+                if 0.98 < s_ < 1.3:
+                    rows.append((bk.get("name", ""), sel[want], (1 / sel[want]) / s_))
+    if not rows:
+        return None
+    pin = [r_ for r_ in rows if "pinnacle" in norm(r_[0])]
+    if pin:
+        return pin[0][1], 1 / pin[0][2], "Pinnacle"
+    return statistics.median(r_[1] for r_ in rows), 1 / statistics.median(r_[2] for r_ in rows), f"Schnitt {len(rows)} Buchmacher"
+
+
+def update_clv(b, fx):
+    """Vor Anpfiff immer den neuesten Vorab-Stand merken; nach Anpfiff ist der letzte Stand die Schlussquote."""
+    if b.get("live") or b.get("close_manual"):
+        return False
+    short = (fx.get("fixture", {}).get("status") or {}).get("short", "")
+    started = short not in ("NS", "TBD", "")
+    if started and (b.get("close") or b.get("close_tried")):
+        return False
+    try:
+        books = prematch_odds(b["fid"])
+    except Exception:
+        books = []
+    cq = closing_quote(books, b["code"])
+    if started:
+        b["close_tried"] = True
+    if not cq:
+        return started
+    b["close"], b["close_fair"], b["close_src"] = round(cq[0], 3), round(cq[1], 3), cq[2]
+    return True
+
+
+def clv_of(b):
+    """CLV in %: deine Quote gegen die faire Schlussquote (ohne Marge)."""
+    ref = b.get("close_fair") or b.get("close")
+    return (b["q"] / ref - 1) * 100 if ref else None
+
+
 def settle_open_bets():
     data = store_get()
     changed = False
@@ -4813,12 +4891,22 @@ def settle_open_bets():
             continue
         if not fx:
             continue
+        if update_clv(b, fx):
+            changed = True
         stt, txt, prov = evaluate_bet(b, fx)
         b["now"] = txt
         if not prov and stt != "offen":
             b["status"], b["result"] = stt, txt
             b["settled"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
             changed = True
+    for b in data["bets"]:     # schon abgerechnet, aber Schlussquote fehlt noch (einmal versuchen)
+        if b["status"] != "offen" and not b.get("live") and not b.get("close") and not b.get("close_tried") and not b.get("close_manual"):
+            try:
+                fx = fixture_by_id(b["fid"])
+            except Exception:
+                fx = None
+            if fx and update_clv(b, fx):
+                changed = True
     if changed:
         store_save()
     return changed
@@ -4826,6 +4914,15 @@ def settle_open_bets():
 
 def _profit(b):
     return b["stake"] * (b["q"] - 1) if b["status"] == "gewonnen" else -b["stake"] if b["status"] == "verloren" else 0.0
+
+
+def clv_chip(b):
+    if b.get("live"):
+        return '<div><span>CLV</span><b style="color:var(--mut)">nur vorab</b></div>'
+    c = clv_of(b)
+    if c is None:
+        return '<div><span>CLV</span><b style="color:var(--mut)">wartet auf Schluss</b></div>'
+    return f'<div><span>CLV</span><b style="color:{"var(--good)" if c > 0 else "var(--bad)"}">{"+" if c >= 0 else ""}{de(c, 1)} %</b></div>'
 
 
 def bets_tab(bank):
@@ -4848,12 +4945,21 @@ def bets_tab(bank):
     staked = sum(b["stake"] for b in done)
     hit = won / len(done) * 100 if done else 0
     roi = profit / staked * 100 if staked else 0
+    clvs = [clv_of(b) for b in bets if clv_of(b) is not None]
+    clv_avg = sum(clvs) / len(clvs) if clvs else None
+    beat = sum(1 for c in clvs if c > 0)
     st.markdown('<div class="wr-card"><div class="wr-kpis">'
                 f'<div><span>Wetten</span><b>{len(bets)}</b></div>'
                 f'<div><span>Treffer</span><b>{won}/{len(done)} ({de(hit, 0)} %)</b></div>'
                 f'<div><span>Gewinn</span><b style="color:{"var(--good)" if profit >= 0 else "var(--bad)"}">{"+" if profit >= 0 else ""}{de(profit)} €</b></div>'
                 f'<div><span>Rendite (ROI)</span><b>{"+" if roi >= 0 else ""}{de(roi, 1)} %</b></div>'
-                '</div><p class="wr-small" style="margin:6px 0 0">Ziel laut Plan: ca. 60 % Treffer. Aussagekräftig erst ab ca. 50 Wetten.</p></div>', unsafe_allow_html=True)
+                f'<div><span>CLV Ø</span><b style="color:{"var(--mut)" if clv_avg is None else "var(--good)" if clv_avg > 0 else "var(--bad)"}">'
+                f'{"–" if clv_avg is None else ("+" if clv_avg >= 0 else "") + de(clv_avg, 1) + " %"}</b></div>'
+                f'<div><span>Schluss geschlagen</span><b>{f"{beat}/{len(clvs)} ({de(beat / len(clvs) * 100, 0)} %)" if clvs else "–"}</b></div>'
+                '</div><p class="wr-small" style="margin:6px 0 0">Ziel laut Plan: ca. 60 % Treffer. Aussagekräftig erst ab ca. 50 Wetten. '
+                '<b>CLV</b> = deine Quote gegen die faire Schlussquote kurz vor Anpfiff (Pinnacle ohne Marge, sonst Schnitt aller Buchmacher). '
+                'Liegt dein CLV Ø auf Dauer über 0 und schlägst du den Schluss in mehr als 55 % der Fälle, hast du echten Vorteil – auch wenn du gerade Pech hast. '
+                'Automatisch für Vorab-Wetten; bei Live-Wetten gibt es keine echte Schlussquote.</p></div>', unsafe_allow_html=True)
     # verfolgte Spiele
     fol = data["follow"]
     if fol:
@@ -4890,15 +4996,28 @@ def bets_tab(bank):
                 '<div class="wr-chips">'
                 f'<div><span>Einsatz</span><b>{de(b["stake"])} €</b></div>'
                 f'<div><span>{"Gewinn" if b["status"] != "offen" else "Möglicher Gewinn"}</span><b>{("+" if pr >= 0 else "") + de(pr) if b["status"] != "offen" else "+" + de(b["stake"] * (b["q"] - 1))} €</b></div>'
-                f'<div><span>Gesetzt</span><b>{"live " + str(b.get("minute")) + chr(39) if b.get("live") else "vorab"}</b></div></div>'
-                f'<div class="wr-small" style="grid-column:1/-1">{H(b.get("result") or b.get("now") or "")} · {H(b.get("league", ""))} · {H(when)}</div></div>',
+                f'<div><span>Gesetzt</span><b>{"live " + str(b.get("minute")) + chr(39) if b.get("live") else "vorab"}</b></div>'
+                + clv_chip(b) + '</div>'
+                f'<div class="wr-small" style="grid-column:1/-1">{H(b.get("result") or b.get("now") or "")} · {H(b.get("league", ""))} · {H(when)}'
+                + (f' · Schluss {de(b["close"])} ({H(b.get("close_src", ""))}{", fair " + de(b["close_fair"]) if b.get("close_fair") else ""})' if b.get("close") else "")
+                + '</div></div>',
                 unsafe_allow_html=True)
+            if not b.get("live"):
+                with st.expander("Schlussquote selbst eintragen", expanded=False):
+                    with st.form(key=f"clv_f_{b['id']}"):
+                        cq = st.number_input("Quote kurz vor Anpfiff (z. B. bei Betano)", min_value=1.01, max_value=100.0,
+                                             value=float(b.get("close") or b["q"]), step=0.01, format="%.2f")
+                        if st.form_submit_button("Speichern", use_container_width=True):
+                            b["close"], b["close_fair"], b["close_src"], b["close_manual"] = cq, None, "selbst eingetragen", True
+                            store_save()
+                            st.rerun()
             if st.button("🗑️ Löschen", key=f"del_{b['id']}"):
                 data["bets"] = [x for x in data["bets"] if x["id"] != b["id"]]
                 store_save()
                 st.rerun()
-    csv = "Datum;Spiel;Wette;Quote;Einsatz;Status;Gewinn;Ergebnis\n" + "\n".join(
-        f'{b["created"][:10]};{b["home"]} - {b["away"]};{b["label"]};{de(b["q"])};{de(b["stake"])};{b["status"]};{de(_profit(b))};{b.get("result") or ""}' for b in bets)
+    csv = "Datum;Spiel;Wette;Quote;Einsatz;Status;Gewinn;Schlussquote;CLV %;Ergebnis\n" + "\n".join(
+        f'{b["created"][:10]};{b["home"]} - {b["away"]};{b["label"]};{de(b["q"])};{de(b["stake"])};{b["status"]};{de(_profit(b))};'
+        f'{de(b["close"]) if b.get("close") else ""};{de(clv_of(b), 1) if clv_of(b) is not None else ""};{b.get("result") or ""}' for b in bets)
     st.download_button("⬇️ Als Tabelle (CSV) herunterladen", csv.encode("utf-8-sig"), file_name="wetten.csv", mime="text/csv", use_container_width=True)
 
 
