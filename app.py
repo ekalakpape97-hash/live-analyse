@@ -3167,6 +3167,13 @@ def detail_body(bank):
         lv_q = {}
     bet_form(f, r["minute"], r["gh"], r["ga"], lv_q, bank, live=True, first_half=bool(r.get("mh")))
 
+    if st.toggle("🏦 Buchmacher-Vergleich (Quoten vor dem Spiel)", key=f"dt_bk_{fid}"):
+        st.markdown('<div class="wr-status warn">Live-Quoten gibt es bei API-Football nur ohne Buchmacher-Namen. Hier siehst du die <b>Quoten vor dem Anpfiff</b> je Buchmacher.</div>', unsafe_allow_html=True)
+        try:
+            bookie_block(f, prematch_odds(fid), compact=True)
+        except Exception as e:
+            st.warning(f"Buchmacher-Quoten nicht verfügbar: {e}")
+
     # 3) Form
     if st.toggle("📜 Letzte 5 Spiele & Direktvergleich", key=f"dt_h_{fid}"):
         history_block(f)
@@ -3542,6 +3549,11 @@ def pre_detail_page(bank):
         return
     st.session_state["pre_fid"] = f["fixture"]["id"]
     pre_analysis(f, bank, d.get("tag", ""))
+    st.markdown('<div class="wr-h2">🏦 Buchmacher-Vergleich</div>', unsafe_allow_html=True)
+    try:
+        bookie_block(f, prematch_odds(f["fixture"]["id"]))
+    except Exception as e:
+        st.warning(f"Buchmacher-Quoten nicht verfügbar: {e}")
     star_button(f["fixture"]["id"], f"pdt_star_{f['fixture']['id']}", fixture=f)
     try:
         books = prematch_odds(f["fixture"]["id"])
@@ -3560,6 +3572,146 @@ def pre_detail_page(bank):
     except Exception:
         q = {}
     bet_form(f, 0, 0, 0, q, bank, live=False, first_half=True)
+
+
+# ---------------- 🏦 Buchmacher-Vergleich (Vorab-Quoten aller Buchmacher, beste Quote, Value gegen Pinnacle) ----------------
+def _bk_key(name, val):
+    """API-Football Markt + Auswahl -> (Gruppe, Auswahl-Code, Text)"""
+    n, v = norm(name), norm(str(val))
+    if n == "match winner":
+        k = {"home": "1", "draw": "X", "away": "2"}.get(v)
+        return ("1X2", k) if k else None
+    if n == "double chance":
+        k = {"home/draw": "1X", "draw/away": "X2", "home/away": "12"}.get(v)
+        return ("DC", k) if k else None
+    if n == "both teams score":
+        k = {"yes": "Ja", "no": "Nein"}.get(v)
+        return ("BTTS", k) if k else None
+    m_ = re.match(r"^(over|under) (\d+(?:\.\d+)?)$", v)
+    if m_ and n in ("goals over/under", "goals over/under first half"):
+        ln = m_.group(2)
+        if ln not in ("0.5", "1.5", "2.5", "3.5", "4.5"):
+            return None
+        return (("HTOU:" if "first half" in n else "OU:") + ln, "O" if m_.group(1) == "over" else "U")
+    if n == "first half winner":
+        k = {"home": "1", "draw": "X", "away": "2"}.get(v)
+        return ("HT1X2", k) if k else None
+    return None
+
+
+def bookie_compare(books):
+    import statistics
+    grp = {}
+    for bk in books or []:
+        bname = bk.get("name", "?")
+        for bet in bk.get("bets", []):
+            for v in bet.get("values", []):
+                kk = _bk_key(bet.get("name", ""), v.get("value", ""))
+                q = fnum(v.get("odd"))
+                if kk and q and q > 1:
+                    grp.setdefault(kk[0], {}).setdefault(bname, {})[kk[1]] = q
+    out = {}
+    for g, per_book in grp.items():
+        sels = sorted({s_ for d in per_book.values() for s_ in d})
+        full = {b: d for b, d in per_book.items() if set(d) == set(sels) and 0.98 < sum(1 / q for q in d.values()) < 1.3}
+        fair, src = None, None
+        pin = next((d for b, d in full.items() if "pinnacle" in norm(b)), None)
+        if pin and len(sels) >= 2:
+            s_ = sum(1 / q for q in pin.values())
+            fair, src = {k: (1 / q) / s_ for k, q in pin.items()}, "Pinnacle"
+        elif len(full) >= 3 and len(sels) >= 2:
+            med = {k: statistics.median((1 / d[k]) / sum(1 / q for q in d.values()) for d in full.values()) for k in sels}
+            z = sum(med.values())
+            fair, src = {k: p / z for k, p in med.items()}, f"Schnitt {len(full)} Buchmacher"
+        rows = []
+        for k in sels:
+            qs = sorted(((d[k], b) for b, d in per_book.items() if k in d), reverse=True)
+            if not qs:
+                continue
+            best_q, best_b = qs[0]
+            p = fair.get(k) if fair else None
+            rows.append({"sel": k, "best": best_q, "book": best_b, "all": qs, "p": p,
+                         "fair": 1 / p if p else None, "value": (p * best_q - 1) * 100 if p else None})
+        if rows:
+            out[g] = {"rows": rows, "src": src, "n": len(per_book)}
+    return out
+
+
+BK_ORDER = ["1X2", "OU:2.5", "OU:1.5", "OU:3.5", "BTTS", "DC", "HT1X2", "HTOU:0.5", "HTOU:1.5"]
+
+
+def _bk_label(g, sel, home, away):
+    if g in ("1X2", "HT1X2"):
+        return ("1. HZ " if g == "HT1X2" else "") + {"1": f"Sieg {home}", "X": "Unentschieden", "2": f"Sieg {away}"}[sel]
+    if g == "DC":
+        return f"Doppelte Chance {sel}"
+    if g == "BTTS":
+        return f"Beide treffen: {sel}"
+    ln = de(float(g.split(":")[1]), 1)
+    return ("1. HZ " if g.startswith("HT") else "") + ("Über " if sel == "O" else "Unter ") + ln
+
+
+def _bk_title(g):
+    return {"1X2": "Sieg / Unentschieden", "BTTS": "Beide treffen", "DC": "Doppelte Chance", "HT1X2": "1. Halbzeit: Sieg"}.get(g) or (
+        ("1. Halbzeit: " if g.startswith("HT") else "") + f"Über/Unter {de(float(g.split(':')[1]), 1)} Tore")
+
+
+def bookie_block(f, books, compact=False):
+    home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
+    cmp_ = bookie_compare(books)
+    if not cmp_:
+        st.markdown('<div class="wr-card">Für dieses Spiel gibt es bei API-Football keine Vorab-Quoten mit Buchmacher-Namen.</div>', unsafe_allow_html=True)
+        return
+    nb = max(v["n"] for v in cmp_.values())
+    # Top-Tipps über alle Märkte
+    cands = []
+    for g, d in cmp_.items():
+        for r_ in d["rows"]:
+            if r_["value"] is not None:
+                cands.append((g, r_))
+    plan = [c for c in cands if Q_MIN <= c[1]["best"] <= Q_MAX]
+    plan.sort(key=lambda c: (-c[1]["value"], -c[1]["p"]))
+    def lvl(r_):
+        return "go" if r_["value"] >= VALUE_MIN else "small" if r_["value"] >= 2 else "no"
+    top = ""
+    good = [c for c in plan if c[1]["value"] >= 0][:3]
+    if good:
+        for g, r_ in good:
+            L = lvl(r_)
+            top += (f'<div class="wr-tip {L}"><h4><span class="wr-amp {L}">{"Value" if L == "go" else "knapp" if L == "small" else "kaum Value"}</span>'
+                    f'{H(_bk_label(g, r_["sel"], home, away))}</h4>'
+                    f'<div class="wr-q">{de(r_["best"])}<small>{H(r_["book"])}</small></div>'
+                    f'<div class="wr-chips"><div><span>Chance</span><b>{de(r_["p"] * 100, 0)} %</b></div>'
+                    f'<div><span>Faire Quote</span><b>{de(r_["fair"])}</b></div>'
+                    f'<div><span>Value</span><b style="color:{"var(--good)" if r_["value"] >= VALUE_MIN else "inherit"}">{"+" if r_["value"] >= 0 else ""}{de(r_["value"], 1)} %</b></div></div></div>')
+    else:
+        likely = sorted([c for c in cands if Q_MIN <= c[1]["best"] <= Q_MAX], key=lambda c: -c[1]["p"])[:1]
+        top = ('<div class="wr-card"><b>Kein Value in deinem Quotenbereich (1,40–1,75).</b> Alle Buchmacher liegen unter der fairen Quote.'
+               + (f'<p class="wr-small" style="margin:6px 0 0">Wahrscheinlichster Tipp in deinem Bereich: <b>{H(_bk_label(likely[0][0], likely[0][1]["sel"], home, away))}</b> '
+                  f'– beste Quote {de(likely[0][1]["best"])} bei {H(likely[0][1]["book"])} ({de(likely[0][1]["p"] * 100, 0)} %, Value {de(likely[0][1]["value"], 1)} %).</p>' if likely else "")
+               + '</div>')
+    st.markdown(f'<div class="wr-h2" style="font-size:1.25rem">🏆 Beste Wette nach Value ({nb} Buchmacher verglichen)</div>' + top, unsafe_allow_html=True)
+    # Märkte
+    for g in [x for x in BK_ORDER if x in cmp_][: (3 if compact else 99)]:
+        d = cmp_[g]
+        pmax = max((r_["p"] or 0) for r_ in d["rows"])
+        body = ""
+        for r_ in d["rows"]:
+            star = " ⭐" if r_["p"] and r_["p"] == pmax else ""
+            vtxt = (("+" if r_["value"] >= 0 else "") + de(r_["value"], 1) + " %") if r_["value"] is not None else "–"
+            vcol = "var(--mut)" if r_["value"] is None or not (Q_HIDE <= r_["best"] <= 2.2) else "var(--good)" if r_["value"] >= VALUE_MIN else "var(--bad)" if r_["value"] < 0 else "inherit"
+            others = " · ".join(f'{H(b)} {de(q)}' for q, b in r_["all"][1:6])
+            body += ('<div style="padding:8px 0;border-top:1px solid var(--line)">'
+                     f'<div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline"><b>{H(_bk_label(g, r_["sel"], home, away))}{star}</b>'
+                     f'<span style="white-space:nowrap"><b style="font-size:1.15rem;color:var(--good)">{de(r_["best"])}</b> <span class="wr-small">{H(r_["book"])}</span></span></div>'
+                     f'<div class="wr-small">Chance <b>{de(r_["p"] * 100, 0) + " %" if r_["p"] else "–"}</b> · faire Quote {de(r_["fair"]) if r_["fair"] else "–"} · '
+                     f'Value <b style="color:{vcol}">{vtxt}</b></div>'
+                     + (f'<div class="wr-small" style="opacity:.85">Andere: {others}</div>' if others else "") + '</div>')
+        st.markdown(f'<div class="wr-card"><b>{H(_bk_title(g))}</b> <span class="wr-small">· faire Quote aus {H(d["src"] or "– (zu wenig Buchmacher)")}</span>{body}</div>',
+                    unsafe_allow_html=True)
+    st.markdown('<p class="wr-small">Grün = beste Quote mit Buchmacher · ⭐ = wahrscheinlichster Ausgang im Markt · Chance/faire Quote = Pinnacle ohne Marge '
+                '(sonst Schnitt aller Buchmacher) · Value = Chance × beste Quote − 1. Betano/Tipico sind bei API-Football meist nicht dabei – '
+                'dort vor dem Setzen kurz vergleichen. Quoten vor dem Spiel, alle 15 Min. aktualisiert.</p>', unsafe_allow_html=True)
 
 
 # ---------------- ⏱️ 1. Halbzeit: Vorab-Quote vs. Live-Quote ----------------
