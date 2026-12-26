@@ -3074,7 +3074,9 @@ def pre_vs_live_block(r):
             tips.append(f"✅ {who[k]}: vor dem Spiel {de(a)}, jetzt {de(b)} (+{de(ch, 0)} %) – die Statistik sieht {de(p * 100, 0)} %, das ist Value von +{de(val, 0)} %.")
         elif ch is not None and ch >= 25 and (val is None or val < 0):
             tips.append(f"⚠️ {who[k]}: Quote stark gestiegen ({de(a)} → {de(b)}), aber die Live-Statistik gibt das nicht her – kein Value.")
-    st.markdown('<div class="wr-card" style="margin-top:-6px"><b>Vor dem Spiel vs. jetzt live</b>'
+    st.markdown(f'<div class="wr-card" style="margin-top:-6px"><b>Vor dem Spiel ({H(src) if src else "keine Vorab-Quote"}) vs. jetzt live</b>'
+                + ('' if src == "Pinnacle" else '<div class="wr-small" style="color:var(--bad)">Pinnacle hat für dieses Spiel keine Vorab-Quote – ersatzweise Schnitt der anderen Buchmacher.</div>')
+                + 
                 '<div style="margin-top:6px">' + rows + '</div>'
                 + (fit_summary(fits, who, r["minute"]) if src_lab == "Statistik" else "")
                 + "".join(f'<p style="margin:6px 0">{H(t)}</p>' for t in tips)
