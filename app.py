@@ -3159,7 +3159,7 @@ def detail_body(bank):
     if r.get("mh"):
         st.markdown('<div class="wr-h2">⏱️ 1. Halbzeit: vor dem Spiel vs. jetzt</div>', unsafe_allow_html=True)
         ht_pre_vs_live_block(r)
-    if st.toggle("📡 Live-Quoten von 10 Buchmachern (⭐ Pinnacle)", value=bool(ODDS_KEY), key=f"dt_oa_{fid}"):
+    if st.toggle("📡 Live-Quoten von 10 Buchmachern", value=bool(ODDS_KEY), key=f"dt_oa_{fid}"):
         live_books_block(f, r["minute"])
 
     # 2) Wette speichern + Stern
@@ -3372,7 +3372,7 @@ def oa_markets(ev):
 
 
 def live_books_block(f, minute=None):
-    st.markdown('<div class="wr-h2">📡 Live-Quoten: 10 Buchmacher ⭐ Pinnacle</div>', unsafe_allow_html=True)
+    st.markdown('<div class="wr-h2">📡 Live-Quoten: 10 Buchmacher</div>', unsafe_allow_html=True)
     if not ODDS_KEY:
         st.markdown('<div class="wr-card"><b>Dafür brauchst du einen Key von The Odds API</b> (gratis: 500 Abfragen/Monat).'
                     '<ol style="margin:8px 0 0;padding-left:18px"><li>Auf the-odds-api.com registrieren und Key kopieren.</li>'
@@ -3415,6 +3415,7 @@ def live_books_block(f, minute=None):
             fair = {k: (1 / q) / s_ for k, q in pin.items()}
         order = ["1", "X", "2"] if g == "1X2" else ["O", "U"]
         body = ""
+        pmax = max(fair.values()) if fair else None
         for k in [x for x in order if x in sels]:
             qs = sorted(sels[k], key=lambda x: -x[0])
             best_q, best_b, _ = qs[0]
@@ -3424,19 +3425,21 @@ def live_books_block(f, minute=None):
                    else ("Über " if k == "O" else "Unter ") + de(float(g[3:]), 1) + " Tore")
             if val is not None and val >= VALUE_MIN and Q_MIN <= best_q <= Q_MAX:
                 tips.append(f"✅ {lab} @ {de(best_q)} bei {best_b} · Value +{de(val, 1)} % gegen Pinnacle")
+            star = " ⭐" if p and pmax and abs(p - pmax) < 1e-9 else ""
             chips = "".join(
                 f'<span style="display:inline-block;margin:3px 4px 0 0;padding:3px 8px;border-radius:8px;font-size:.85rem;'
                 f'border:1px solid {"#C9A227" if pn else "var(--line)"};background:{"#FFF6D6" if pn else ("#E8F5EC" if q == best_q else "#fff")};'
-                f'font-weight:{700 if pn or q == best_q else 500}">{"⭐ " if pn else ""}{H(b)} {de(q)}</span>' for q, b, pn in qs)
+                f'font-weight:{700 if pn or q == best_q else 500}">{H(b)} {de(q)}</span>' for q, b, pn in qs)
             vcol = "var(--mut)" if val is None or not (Q_HIDE <= best_q <= 2.2) else "var(--good)" if val >= VALUE_MIN else "var(--bad)" if val < 0 else "inherit"
             body += ('<div style="padding:8px 0;border-top:1px solid var(--line)">'
-                     f'<div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline"><b>{H(lab)}</b>'
-                     f'<span style="white-space:nowrap">⭐ <b>{de(pin[k]) if pin.get(k) else "–"}</b> <span class="wr-small">Pinnacle</span></span></div>'
-                     f'<div class="wr-small">Chance {de(p * 100, 0) + " %" if p else "–"} · beste Quote <b style="color:var(--good)">{de(best_q)}</b> {H(best_b)} · '
+                     f'<div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline"><b>{H(lab)}{star}</b>'
+                     f'<span style="white-space:nowrap"><b style="font-size:1.15rem;color:var(--good)">{de(best_q)}</b> <span class="wr-small">{H(best_b)}</span></span></div>'
+                     f'<div class="wr-small">Chance <b>{de(p * 100, 0) + " %" if p else "–"}</b> · faire Quote {de(1 / p) if p else "–"} · '
+                     f'Pinnacle <b style="color:#8A6A00">{de(pin[k]) if pin.get(k) else "–"}</b> · '
                      f'Value <b style="color:{vcol}">{(("+" if val >= 0 else "") + de(val, 1) + " %") if val is not None else "–"}</b></div>'
                      f'<div>{chips}</div></div>')
         title = "Sieg / Unentschieden" if g == "1X2" else f"Über/Unter {de(float(g[3:]), 1)} Tore"
-        st.markdown(f'<div class="wr-card"><b>{H(title)}</b>{body}</div>', unsafe_allow_html=True)
+        st.markdown(f'<div class="wr-card"><b>{H(title)}</b> <span class="wr-small">· faire Quote aus {"Pinnacle" if fair else "– (Pinnacle fehlt)"} · live</span>{body}</div>', unsafe_allow_html=True)
     upd = ""
     try:
         lu = max(b.get("last_update", "") for b in ev["bookmakers"])
@@ -3444,7 +3447,7 @@ def live_books_block(f, minute=None):
     except Exception:
         pass
     st.markdown(("".join(f'<p style="margin:6px 0">{H(t)}</p>' for t in tips) if tips else "")
-                + f'<p class="wr-small">⭐ = Pinnacle (faire Quote, Chance ohne Marge) · grün = beste Quote · Value = beste Quote gegen Pinnacle. '
+                + f'<p class="wr-small">⭐ = wahrscheinlichster Ausgang im Markt · grün = beste Quote · gold = Pinnacle (faire Quote, Chance ohne Marge) · Value = beste Quote gegen Pinnacle. '
                   f'{nb} Buchmacher · aktualisiert jede Minute · bis 40 Sek. Verzögerung{upd} · Credits übrig: {H(left)} (diese Abfrage: {H(last)})</p>',
                 unsafe_allow_html=True)
 
@@ -3880,7 +3883,7 @@ def bookie_block(f, books, compact=False):
             star = " ⭐" if r_["p"] and r_["p"] == pmax else ""
             vtxt = (("+" if r_["value"] >= 0 else "") + de(r_["value"], 1) + " %") if r_["value"] is not None else "–"
             vcol = "var(--mut)" if r_["value"] is None or not (Q_HIDE <= r_["best"] <= 2.2) else "var(--good)" if r_["value"] >= VALUE_MIN else "var(--bad)" if r_["value"] < 0 else "inherit"
-            others = " · ".join(f'{H(b)} {de(q)}' for q, b in r_["all"][1:6])
+            others = " · ".join((f'<b style="color:#8A6A00">{H(b)} {de(q)}</b>' if "pinnacle" in norm(b) else f'{H(b)} {de(q)}') for q, b in r_["all"][1:6])
             body += ('<div style="padding:8px 0;border-top:1px solid var(--line)">'
                      f'<div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline"><b>{H(_bk_label(g, r_["sel"], home, away))}{star}</b>'
                      f'<span style="white-space:nowrap"><b style="font-size:1.15rem;color:var(--good)">{de(r_["best"])}</b> <span class="wr-small">{H(r_["book"])}</span></span></div>'
