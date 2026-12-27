@@ -3159,6 +3159,8 @@ def detail_body(bank):
     if r.get("mh"):
         st.markdown('<div class="wr-h2">⏱️ 1. Halbzeit: vor dem Spiel vs. jetzt</div>', unsafe_allow_html=True)
         ht_pre_vs_live_block(r)
+    if st.toggle("📡 Live-Quoten von 10 Buchmachern (⭐ Pinnacle)", value=bool(ODDS_KEY), key=f"dt_oa_{fid}"):
+        live_books_block(f, r["minute"])
 
     # 2) Wette speichern + Stern
     star_button(fid, f"dt_star_{fid}")
@@ -3269,6 +3271,182 @@ def tennis_odds(sport_key, regions):
         raise RuntimeError("Key ungültig oder Credits aufgebraucht.")
     r.raise_for_status()
     return r.json(), r.headers.get("x-requests-remaining", "?")
+
+
+# ---------------- 📡 Live-Quoten von 10 Buchmachern (The Odds API), Pinnacle mit ⭐ ----------------
+OA_BOOKS = ["pinnacle", "betano_de", "bwin_de", "tipico_de", "interwetten_de", "unibet_eu", "williamhill", "onexbet", "betfair_ex_eu", "marathonbet"]
+OA_LEAGUES = {39: "soccer_epl", 40: "soccer_efl_champ", 41: "soccer_england_league1", 42: "soccer_england_league2", 45: "soccer_fa_cup",
+              78: "soccer_germany_bundesliga", 79: "soccer_germany_bundesliga2", 80: "soccer_germany_liga3", 140: "soccer_spain_la_liga",
+              141: "soccer_spain_segunda_division", 135: "soccer_italy_serie_a", 136: "soccer_italy_serie_b", 61: "soccer_france_ligue_one",
+              62: "soccer_france_ligue_two", 88: "soccer_netherlands_eredivisie", 94: "soccer_portugal_primeira_liga", 144: "soccer_belgium_first_div",
+              203: "soccer_turkey_super_league", 179: "soccer_spl", 218: "soccer_austria_bundesliga", 207: "soccer_switzerland_superleague",
+              119: "soccer_denmark_superliga", 103: "soccer_norway_eliteserien", 113: "soccer_sweden_allsvenskan", 197: "soccer_greece_super_league",
+              106: "soccer_poland_ekstraklasa", 2: "soccer_uefa_champs_league", 3: "soccer_uefa_europa_league", 848: "soccer_uefa_europa_conference_league",
+              253: "soccer_usa_mls", 71: "soccer_brazil_campeonato", 128: "soccer_argentina_primera_division", 262: "soccer_mexico_ligamx",
+              98: "soccer_japan_j_league", 292: "soccer_korea_kleague1", 188: "soccer_australia_aleague", 169: "soccer_china_superleague"}
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def oa_soccer_sports():
+    r = requests.get(f"{ODDS_BASE}/sports", params={"apiKey": ODDS_KEY}, timeout=20)    # kostet keine Credits
+    if r.status_code == 401:
+        raise RuntimeError("The-Odds-API-Key wird nicht akzeptiert (Secrets → ODDS_API_KEY prüfen).")
+    r.raise_for_status()
+    return [x for x in r.json() if str(x.get("key", "")).startswith("soccer") and x.get("active")]
+
+
+def oa_sport_for(f):
+    sports = oa_soccer_sports()
+    keys = {x["key"] for x in sports}
+    k = OA_LEAGUES.get(f["league"]["id"])
+    if k in keys:
+        return k
+    want = set(toks(f["league"].get("name", ""))) | set(toks(f["league"].get("country", "")))
+    best, bk = 0, None
+    for x in sports:
+        have = set(toks(x.get("title", ""))) | set(toks(x.get("description", ""))) | set(toks(x["key"].replace("_", " ")))
+        sc = len(want & have)
+        if sc > best:
+            best, bk = sc, x["key"]
+    return bk if best >= 2 else None
+
+
+@st.cache_resource
+def _oa_flags():
+    return {"use_regions": False}
+
+
+@st.cache_data(ttl=75, show_spinner=False)
+def oa_odds(sport_key, tick):
+    base = {"apiKey": ODDS_KEY, "markets": "h2h,totals", "oddsFormat": "decimal"}
+    fl = _oa_flags()
+    r = None
+    if not fl["use_regions"]:
+        r = requests.get(f"{ODDS_BASE}/sports/{sport_key}/odds", params={**base, "bookmakers": ",".join(OA_BOOKS)}, timeout=20)
+    if r is None or r.status_code == 422:      # Buchmacher-Name unbekannt -> ab jetzt Regionen EU + DE
+        fl["use_regions"] = True
+        r = requests.get(f"{ODDS_BASE}/sports/{sport_key}/odds", params={**base, "regions": "eu,de"}, timeout=20)
+    if r.status_code == 401:
+        raise RuntimeError("Key ungültig oder Credits aufgebraucht.")
+    r.raise_for_status()
+    return r.json(), r.headers.get("x-requests-remaining", "?"), r.headers.get("x-requests-last", "?")
+
+
+def _name_sim(a, b):
+    import difflib
+    ta, tb = set(toks(a)), set(toks(b))
+    tok = len(ta & tb) / max(1, min(len(ta), len(tb))) if ta and tb else 0
+    return max(tok, difflib.SequenceMatcher(None, norm(a), norm(b)).ratio())
+
+
+def oa_find_event(events, f):
+    h, a = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
+    best, ev = 0, None
+    for e in events:
+        sh, sa = _name_sim(h, e.get("home_team", "")), _name_sim(a, e.get("away_team", ""))
+        if min(sh, sa) >= 0.5 and sh + sa > best:
+            best, ev = sh + sa, e
+    return ev
+
+
+def oa_markets(ev):
+    """-> {gruppe: {auswahl: [(quote, buchmacher-name, ist_pinnacle)]}} für 1X2 und Über/Unter (alle Linien)."""
+    out = {}
+    home, away = ev.get("home_team"), ev.get("away_team")
+    for bk in ev.get("bookmakers", []):
+        title, pin = bk.get("title", bk.get("key", "?")), bk.get("key") == "pinnacle"
+        for mk in bk.get("markets", []):
+            for o in mk.get("outcomes", []):
+                q = fnum(o.get("price"))
+                if not q or q <= 1:
+                    continue
+                if mk.get("key") == "h2h":
+                    k = "1" if o.get("name") == home else "2" if o.get("name") == away else "X" if norm(o.get("name")) == "draw" else None
+                    if k:
+                        out.setdefault("1X2", {}).setdefault(k, []).append((q, title, pin))
+                elif mk.get("key") == "totals" and o.get("point") is not None:
+                    g = f"OU:{float(o['point']):g}"
+                    k = "O" if norm(o.get("name")) == "over" else "U"
+                    out.setdefault(g, {}).setdefault(k, []).append((q, title, pin))
+    return out
+
+
+def live_books_block(f, minute=None):
+    st.markdown('<div class="wr-h2">📡 Live-Quoten: 10 Buchmacher ⭐ Pinnacle</div>', unsafe_allow_html=True)
+    if not ODDS_KEY:
+        st.markdown('<div class="wr-card"><b>Dafür brauchst du einen Key von The Odds API</b> (gratis: 500 Abfragen/Monat).'
+                    '<ol style="margin:8px 0 0;padding-left:18px"><li>Auf the-odds-api.com registrieren und Key kopieren.</li>'
+                    '<li>Streamlit → deine App → ⋮ → Settings → Secrets: <code>ODDS_API_KEY = "dein-key"</code> → Save.</li>'
+                    '<li>Key nie in den Chat oder ins GitHub-Repo schreiben.</li></ol></div>', unsafe_allow_html=True)
+        return
+    import time as _t
+    try:
+        sk = oa_sport_for(f)
+    except Exception as e:
+        st.warning(f"The Odds API: {e}")
+        return
+    if not sk:
+        st.markdown(f'<div class="wr-card">Die Liga <b>{H(f["league"].get("name", ""))}</b> ({H(f["league"].get("country", ""))}) gibt es bei The Odds API nicht '
+                    '– Live-Quoten mehrerer Buchmacher nur für größere Ligen.</div>', unsafe_allow_html=True)
+        return
+    try:
+        events, left, last = oa_odds(sk, int(_t.time() // 60))
+    except Exception as e:
+        st.warning(f"Live-Quoten nicht geladen: {e}")
+        return
+    st.session_state["odds_left"] = left
+    ev = oa_find_event(events, f)
+    if not ev or not ev.get("bookmakers"):
+        st.markdown('<div class="wr-card">Für dieses Spiel hat The Odds API gerade keine Quoten (Markt evtl. kurz gesperrt, z. B. nach einem Tor).'
+                    f'<p class="wr-small" style="margin:6px 0 0">Credits übrig: {H(left)}</p></div>', unsafe_allow_html=True)
+        return
+    home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
+    mk = oa_markets(ev)
+    nb = len({b.get("key") for b in ev["bookmakers"]})
+    groups = (["1X2"] if "1X2" in mk else []) + sorted([g for g in mk if g.startswith("OU:")],
+                                                      key=lambda g: (-sum(len(v) for v in mk[g].values()), float(g[3:])))[:3]
+    tips = []
+    for g in groups:
+        sels = mk[g]
+        pin = {k: next((q for q, _, p in v if p), None) for k, v in sels.items()}
+        fair = None
+        if all(pin.values()) and len(pin) >= 2:
+            s_ = sum(1 / q for q in pin.values())
+            fair = {k: (1 / q) / s_ for k, q in pin.items()}
+        order = ["1", "X", "2"] if g == "1X2" else ["O", "U"]
+        body = ""
+        for k in [x for x in order if x in sels]:
+            qs = sorted(sels[k], key=lambda x: -x[0])
+            best_q, best_b, _ = qs[0]
+            p = fair.get(k) if fair else None
+            val = (p * best_q - 1) * 100 if p else None
+            lab = ({"1": f"Sieg {home}", "X": "Unentschieden", "2": f"Sieg {away}"}[k] if g == "1X2"
+                   else ("Über " if k == "O" else "Unter ") + de(float(g[3:]), 1) + " Tore")
+            if val is not None and val >= VALUE_MIN and Q_MIN <= best_q <= Q_MAX:
+                tips.append(f"✅ {lab} @ {de(best_q)} bei {best_b} · Value +{de(val, 1)} % gegen Pinnacle")
+            chips = "".join(
+                f'<span style="display:inline-block;margin:3px 4px 0 0;padding:3px 8px;border-radius:8px;font-size:.85rem;'
+                f'border:1px solid {"#C9A227" if pn else "var(--line)"};background:{"#FFF6D6" if pn else ("#E8F5EC" if q == best_q else "#fff")};'
+                f'font-weight:{700 if pn or q == best_q else 500}">{"⭐ " if pn else ""}{H(b)} {de(q)}</span>' for q, b, pn in qs)
+            vcol = "var(--mut)" if val is None or not (Q_HIDE <= best_q <= 2.2) else "var(--good)" if val >= VALUE_MIN else "var(--bad)" if val < 0 else "inherit"
+            body += ('<div style="padding:8px 0;border-top:1px solid var(--line)">'
+                     f'<div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline"><b>{H(lab)}</b>'
+                     f'<span style="white-space:nowrap">⭐ <b>{de(pin[k]) if pin.get(k) else "–"}</b> <span class="wr-small">Pinnacle</span></span></div>'
+                     f'<div class="wr-small">Chance {de(p * 100, 0) + " %" if p else "–"} · beste Quote <b style="color:var(--good)">{de(best_q)}</b> {H(best_b)} · '
+                     f'Value <b style="color:{vcol}">{(("+" if val >= 0 else "") + de(val, 1) + " %") if val is not None else "–"}</b></div>'
+                     f'<div>{chips}</div></div>')
+        title = "Sieg / Unentschieden" if g == "1X2" else f"Über/Unter {de(float(g[3:]), 1)} Tore"
+        st.markdown(f'<div class="wr-card"><b>{H(title)}</b>{body}</div>', unsafe_allow_html=True)
+    upd = ""
+    try:
+        lu = max(b.get("last_update", "") for b in ev["bookmakers"])
+        upd = f" · Stand {datetime.fromisoformat(lu.replace('Z', '+00:00')).astimezone(berlin_now().tzinfo).strftime('%H:%M:%S')}"
+    except Exception:
+        pass
+    st.markdown(("".join(f'<p style="margin:6px 0">{H(t)}</p>' for t in tips) if tips else "")
+                + f'<p class="wr-small">⭐ = Pinnacle (faire Quote, Chance ohne Marge) · grün = beste Quote · Value = beste Quote gegen Pinnacle. '
+                  f'{nb} Buchmacher · aktualisiert jede Minute · bis 40 Sek. Verzögerung{upd} · Credits übrig: {H(left)} (diese Abfrage: {H(last)})</p>',
+                unsafe_allow_html=True)
 
 
 def tennis_match(ev):
