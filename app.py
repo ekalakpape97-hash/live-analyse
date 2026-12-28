@@ -989,7 +989,9 @@ def ui():
         pre_detail_page(bank)
         return
 
-    tab_live, tab_fit, tab_pre, tab_bets = st.tabs(["● Live", "✓ Passt", "Vorab", "Wetten"])
+    tab_live, tab_tri, tab_fit, tab_pre, tab_bets = st.tabs(["● Live", "✅ 3-Check", "✓ Passt", "Vorab", "Wetten"])
+    with tab_tri:
+        triple_tab(bank)
     with tab_bets:
         bets_tab(bank)
     with tab_live:
@@ -3450,6 +3452,193 @@ def live_books_block(f, minute=None):
                 + f'<p class="wr-small">⭐ = wahrscheinlichster Ausgang im Markt · grün = beste Quote · gold = Pinnacle (faire Quote, Chance ohne Marge) · Value = beste Quote gegen Pinnacle. '
                   f'{nb} Buchmacher · aktualisiert jede Minute · bis 40 Sek. Verzögerung{upd} · Credits übrig: {H(left)} (diese Abfrage: {H(last)})</p>',
                 unsafe_allow_html=True)
+
+
+# ---------------- ✅✅✅ Dreifach-Check: Statistik + Pinnacle + normale Quote ----------------
+def pick_live_all(od):
+    """API-Football Live-Quoten -> {("1X2","1"): q, ("OU:2.5","O"): q, ...} (alle Über/Unter-Linien)"""
+    out = {}
+    if not od:
+        return out
+    for bet in od[0].get("odds", []):
+        name = norm(bet.get("name", ""))
+        for v in bet.get("values", []):
+            if v.get("suspended"):
+                continue
+            val, q = norm(v.get("value", "")), fnum(v.get("odd"))
+            if not q or q <= 1:
+                continue
+            if re.search(r"^(fulltime result|match winner|1x2)$", name):
+                k = {"home": "1", "draw": "X", "away": "2"}.get(val)
+                if k:
+                    out[("1X2", k)] = q
+            elif re.search(r"^(over/under line|over/under|match goals)$", name) and val in ("over", "under"):
+                ln = fnum(v.get("handicap"))
+                if ln is not None:
+                    out[(f"OU:{ln:g}", "O" if val == "over" else "U")] = q
+    return out
+
+
+def triple_game(f, sport_key, events):
+    r = scan_one(f)
+    if not r.get("has_stats"):
+        return None
+    m, fid = r["m"], r["fid"]
+    home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
+    ev = oa_find_event(events, f) if events else None
+    mk = oa_markets(ev) if ev else {}
+    try:
+        af = pick_live_all(live_odds(fid))
+    except Exception:
+        af = {}
+    rows = []
+    groups = set(g for g, _ in af) | set(mk)
+    for g in groups:
+        sels = ["1", "X", "2"] if g == "1X2" else ["O", "U"]
+        pin = {k: next((q for q, _, p in mk.get(g, {}).get(k, []) if p), None) for k in sels}
+        fair = None
+        if all(pin.values()):
+            s_ = sum(1 / q for q in pin.values())
+            if 1.0 < s_ < 1.15:
+                fair = {k: (1 / q) / s_ for k, q in pin.items()}
+        for k in sels:
+            bet = next(((q, t) for q, t, _ in mk.get(g, {}).get(k, []) if "betano" in norm(t)), None)
+            q, src = (bet[0], "Betano") if bet else ((af.get((g, k)), "Live-Quote") if af.get((g, k)) else (None, None))
+            if not q:
+                continue
+            if g == "1X2":
+                p_st = p_model(m, "Match Winner", {"1": "home", "X": "draw", "2": "away"}[k], None)
+                lab = {"1": f"Sieg {home}", "X": "Unentschieden", "2": f"Sieg {away}"}[k]
+            else:
+                ln = g[3:]
+                p_st = p_model(m, "Over/Under", "Over" if k == "O" else "Under", ln)
+                lab = ("Über " if k == "O" else "Unter ") + de(float(ln), 1) + " Tore"
+            if p_st is None or p_st <= 0.01 or p_st >= 0.995:
+                continue
+            p_pin = fair.get(k) if fair else None
+            v_st = (p_st * q - 1) * 100
+            v_pin = (p_pin * q - 1) * 100 if p_pin else None
+            ok_st = v_st >= VALUE_MIN
+            ok_pin = v_pin is not None and v_pin >= 0
+            ok_q = Q_MIN <= q <= Q_MAX
+            n = ok_st + ok_pin + ok_q
+            if n >= 2:
+                rows.append({"lab": lab, "q": q, "src": src, "p_st": p_st, "p_pin": p_pin, "pin_q": pin.get(k), "v_st": v_st, "v_pin": v_pin,
+                             "ok": (ok_st, ok_pin, ok_q), "n": n})
+    if not rows:
+        return {"r": r, "rows": [], "pin": bool(fair_any(mk))}
+    rows.sort(key=lambda x: (-x["n"], -(x["v_pin"] if x["v_pin"] is not None else -99), -x["v_st"]))
+    return {"r": r, "rows": rows, "pin": bool(mk)}
+
+
+def fair_any(mk):
+    return bool(mk)
+
+
+def _tick_html(ok, txt):
+    return (f'<div style="padding:4px 8px;border-radius:8px;font-size:.85rem;background:{"#E8F5EC" if ok else "#FBEAEA"};'
+            f'color:{"var(--good)" if ok else "var(--bad)"}">{"✓" if ok else "✗"} {txt}</div>')
+
+
+def triple_card(g, row):
+    r = g["r"]
+    f = r["f"]
+    ok_st, ok_pin, ok_q = row["ok"]
+    allok = all(row["ok"])
+    t_st = f'📊 Statistik {de(row["p_st"] * 100, 0)} % · Value {("+" if row["v_st"] >= 0 else "") + de(row["v_st"], 1)} %'
+    t_pin = (f'📌 Pinnacle {de(row["p_pin"] * 100, 0)} % (fair {de(1 / row["p_pin"])}) · {("+" if row["v_pin"] >= 0 else "") + de(row["v_pin"], 1)} %'
+             if row["p_pin"] else "📌 Pinnacle: keine Live-Quote")
+    t_q = f'💶 Quote {de(row["q"])} ({H(row["src"])}) {"im Plan 1,40–1,75" if ok_q else "außerhalb 1,40–1,75"}'
+    return (f'<div class="wr-card" style="margin-bottom:10px;border:2px solid {"var(--good)" if allok else "#E0A800"}">'
+            f'<div class="wr-small">{r["minute"]}\' · {H(f["league"].get("name", ""))}</div>'
+            f'<h4 style="margin:2px 0 6px">{H(f["teams"]["home"]["name"])} {r["gh"]}:{r["ga"]} {H(f["teams"]["away"]["name"])}</h4>'
+            f'<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><b style="font-size:1.1rem">{"✅ " if allok else "⚠️ "}{H(row["lab"])}</b>'
+            f'<b style="font-size:1.3rem">{de(row["q"])}</b></div>'
+            f'<div style="display:grid;gap:4px;margin-top:6px">{_tick_html(ok_st, t_st)}{_tick_html(ok_pin, t_pin)}{_tick_html(ok_q, t_q)}</div>'
+            f'<div class="wr-small" style="margin-top:6px">{"Alle 3 passen – Einsatz laut Plan (2 % Bankroll)." if allok else f"{row[chr(110)]} von 3 passen – nur beobachten."}</div></div>')
+
+
+def triple_body(bank):
+    import time as _t
+    try:
+        fx = live_fixtures()
+    except Exception as e:
+        st.error(f"Live-Spiele konnten nicht geladen werden: {e}")
+        return
+    alle = st.session_state.get("tri_alle", False)
+    fen = st.session_state.get("tri_fenster", "Minute 55–80 (deine Regel)")
+    lo, hi = (MIN_FROM, MIN_TO) if fen.startswith("Minute 55") else (1, 130)
+    cand = [f for f in fx if (alle or f["league"].get("id") in TOP_LIGEN) and lo <= int(f["fixture"]["status"].get("elapsed") or 0) <= hi
+            and f["fixture"]["status"].get("short") not in ("HT", "BT", "P")]
+    cand = sorted(cand, key=lambda f: f["league"].get("id") not in TOP_LIGEN)[:20]
+    if not ODDS_KEY:
+        st.markdown('<div class="wr-status warn">⚠️ Ohne <b>ODDS_API_KEY</b> (The Odds API) gibt es keine Live-Pinnacle-Quote → kein Spiel kann alle 3 Häkchen bekommen. '
+                    'Key in Streamlit → Settings → Secrets eintragen.</div>', unsafe_allow_html=True)
+    if not cand:
+        st.markdown(f'<div class="es"><div class="i">⚽</div><div class="t">Gerade kein passendes Spiel</div>'
+                    f'<div class="x">{len(fx)} Spiele weltweit live. „Alle Ligen“ oder „Alle Minuten“ wählen.</div></div>', unsafe_allow_html=True)
+        return
+    # Pinnacle/Betano: 1 Abfrage pro Liga (alle 2 Min. neu)
+    events_by_key, keys, left = {}, {}, "?"
+    if ODDS_KEY:
+        for f in cand:
+            try:
+                keys[f["fixture"]["id"]] = oa_sport_for(f)
+            except Exception:
+                keys[f["fixture"]["id"]] = None
+        for sk in {k for k in keys.values() if k}:
+            try:
+                events_by_key[sk], left, _ = oa_odds(sk, int(_t.time() // 120))
+            except Exception as e:
+                st.warning(f"The Odds API ({sk}): {e}")
+    res = []
+    with st.spinner(f"Prüfe Statistik, Pinnacle und Quote in {len(cand)} Spielen …"):
+        for f in cand:
+            try:
+                sk = keys.get(f["fixture"]["id"])
+                g = triple_game(f, sk, events_by_key.get(sk))
+                if g:
+                    res.append(g)
+            except Exception:
+                pass
+    full = [(g, row) for g in res for row in g["rows"] if row["n"] == 3]
+    two = [(g, row) for g in res for row in g["rows"] if row["n"] == 2]
+    full.sort(key=lambda x: -(x[1]["v_pin"] or 0))
+    n_pin = sum(1 for g in res if g["pin"])
+    st.markdown(f'<p class="wr-small">{len(cand)} Spiele geprüft · {len(res)} mit Statistik · {n_pin} mit Live-Pinnacle · '
+                f'The-Odds-API-Credits übrig: {H(left)} · {len(events_by_key)} Liga-Abfragen à 2 Credits</p>', unsafe_allow_html=True)
+    st.markdown(f'<div class="wr-h2">✅ Alle 3 passen ({len(full)})</div>', unsafe_allow_html=True)
+    if full:
+        for g, row in full:
+            st.markdown(triple_card(g, row), unsafe_allow_html=True)
+            if st.button("📊 Spiel öffnen ›", key=f"tri_open_{g['r']['fid']}_{row['lab']}", use_container_width=True):
+                st.session_state["detail_fid"] = g["r"]["fid"]
+                st.rerun()
+    else:
+        st.markdown('<div class="wr-status bad">Gerade passt bei keinem Spiel alles zusammen. Lieber warten als eine schwächere Wette nehmen.</div>',
+                    unsafe_allow_html=True)
+    if two:
+        with st.expander(f"⚠️ 2 von 3 passen ({len(two)}) – nur beobachten"):
+            st.markdown("".join(triple_card(g, row) for g, row in two[:15]), unsafe_allow_html=True)
+    st.markdown('<p class="wr-small"><b>Die 3 Prüfungen:</b> 📊 Statistik – dein Modell sieht mind. 5 % Value bei dieser Quote · '
+                '📌 Pinnacle – die Quote liegt über der fairen Pinnacle-Live-Quote (ohne Marge) · 💶 Quote – Betano (sonst normale Live-Quote) liegt in deinem Plan 1,40–1,75. '
+                'Pinnacle live nur für größere Ligen. Wetten ab 18.</p>', unsafe_allow_html=True)
+
+
+def triple_tab(bank):
+    c1, c2 = st.columns(2)
+    with c1:
+        st.toggle("Alle Ligen", value=False, key="tri_alle")
+    with c2:
+        auto = st.toggle("Auto alle 3 Min.", value=False, key="tri_auto",
+                         help="Kostet bei jeder Prüfung ca. 2 Credits pro Liga bei The Odds API.")
+    st.radio("Zeitfenster", ["Minute 55–80 (deine Regel)", "Alle Minuten"], horizontal=True, key="tri_fenster")
+    frag = getattr(st, "fragment", None)
+    if auto and frag:
+        frag(run_every=180)(triple_body)(bank)
+    elif st.button("✅ Jetzt prüfen", type="primary", use_container_width=True, key="tri_btn") or st.session_state.get("tri_shown"):
+        st.session_state["tri_shown"] = True
+        triple_body(bank)
 
 
 def tennis_match(ev):
