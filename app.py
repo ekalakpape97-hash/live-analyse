@@ -2297,7 +2297,7 @@ def chat_tab(bank):
 
 
 # ---------------- 🏠 Übersicht: läuft beim Öffnen automatisch ----------------
-def ov_card(r, with_l5=False):
+def ov_card(r, with_l5=False, compact=False):
     f, S = r["f"], r["S"]
     home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
     minute = r["minute"]
@@ -2346,8 +2346,8 @@ def ov_card(r, with_l5=False):
            f'<i style="width:{r["p0"] * 100:.1f}%;background:var(--line)"></i><i style="width:{na * 100:.1f}%;background:var(--a)"></i></div>'
            f'<div class="oc-barlab"><span style="color:var(--h)">{H(home)} {de(nh * 100, 0)} %</span><span>kein Tor {de(r["p0"] * 100, 0)} %</span>'
            f'<span style="color:var(--a)">{de(na * 100, 0)} % {H(away)}</span></div>')
-    details = threat_chart(r, with_l5) + pressure_html(r) + chances_defense_html(r)
-    more = (details if with_l5 else
+    details = "" if compact else threat_chart(r, with_l5) + pressure_html(r) + chances_defense_html(r)
+    more = (details if with_l5 or compact else
             f'<details class="oc-more"><summary>Grafik & Details ▾</summary>{details}</details>')
     return (f'<div class="wr-card oc">{head}{tiles}{hz}{bar}<div class="wr-small" style="margin-top:4px">{H(stats)}</div>{more}</div>')
 
@@ -3159,37 +3159,44 @@ def detail_body(bank):
     import time as _t
     st.markdown(f'<p class="wr-small" style="text-align:right;margin:0">Stand {berlin_now().strftime("%H:%M:%S")}</p>', unsafe_allow_html=True)
     home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
-    st.markdown(ov_card(r, with_l5=True), unsafe_allow_html=True)
+    st.markdown(ov_card(r, compact=True), unsafe_allow_html=True)
+    t_spiel, t_quote, t_bm, t_wette, t_form = st.tabs(["Spiel", "Quoten", "Anbieter", "Wette", "Form"])
 
-    # 1) Vorab vs. live
-    st.markdown('<div class="wr-h2">💶 Quoten: vor dem Spiel vs. jetzt</div>', unsafe_allow_html=True)
-    pre_vs_live_block(r)
-    if r.get("mh"):
-        st.markdown('<div class="wr-h2">⏱️ 1. Halbzeit: vor dem Spiel vs. jetzt</div>', unsafe_allow_html=True)
-        ht_pre_vs_live_block(r)
-    if st.toggle("📡 Live-Quoten von 10 Buchmachern", value=bool(ODDS_KEY), key=f"dt_oa_{fid}"):
-        live_books_block(f, r["minute"])
+    with t_spiel:      # Statistik & Verlauf
+        if r["has_stats"]:
+            st.markdown(threat_chart(r, True) + pressure_html(r) + chances_defense_html(r), unsafe_allow_html=True)
+        else:
+            st.markdown('<div class="wr-card">Für dieses Spiel gibt es keine Live-Statistik.</div>', unsafe_allow_html=True)
 
-    # 2) Wette speichern + Stern
-    star_button(fid, f"dt_star_{fid}")
-    try:
-        lv_q = pick_live_main(live_odds(fid), r["gh"] + r["ga"])
-        lv_q.update({"HT_" + k: v for k, v in pick_live_ht(live_odds(fid)).items()})
-    except Exception:
-        lv_q = {}
-    bet_form(f, r["minute"], r["gh"], r["ga"], lv_q, bank, live=True, first_half=bool(r.get("mh")))
+    with t_quote:      # Vorab vs. live
+        st.markdown('<div class="wr-h2" style="margin-top:4px">💶 Vor dem Spiel vs. jetzt live</div>', unsafe_allow_html=True)
+        pre_vs_live_block(r)
+        if r.get("mh"):
+            st.markdown('<div class="wr-h2">⏱️ 1. Halbzeit</div>', unsafe_allow_html=True)
+            ht_pre_vs_live_block(r)
 
-    if st.toggle("🏦 Buchmacher-Vergleich (Quoten vor dem Spiel)", key=f"dt_bk_{fid}"):
-        st.markdown('<div class="wr-status warn">Live-Quoten gibt es bei API-Football nur ohne Buchmacher-Namen. Hier siehst du die <b>Quoten vor dem Anpfiff</b> je Buchmacher.</div>', unsafe_allow_html=True)
+    with t_bm:         # Buchmacher: live (The Odds API) + vorab (API-Football)
+        if st.toggle("📡 Live-Quoten von 10 Buchmachern", value=bool(ODDS_KEY), key=f"dt_oa_{fid}",
+                     help="Kostet ca. 2 Credits pro Minute bei The Odds API."):
+            live_books_block(f, r["minute"])
+        with st.expander("🕒 Quoten vor dem Anpfiff je Buchmacher", expanded=not ODDS_KEY):
+            try:
+                bookie_block(f, prematch_odds(fid), compact=True)
+            except Exception as e:
+                st.warning(f"Buchmacher-Quoten nicht verfügbar: {e}")
+
+    with t_wette:      # Stern + Wette speichern
+        star_button(fid, f"dt_star_{fid}")
         try:
-            bookie_block(f, prematch_odds(fid), compact=True)
-        except Exception as e:
-            st.warning(f"Buchmacher-Quoten nicht verfügbar: {e}")
+            lv_q = pick_live_main(live_odds(fid), r["gh"] + r["ga"])
+            lv_q.update({"HT_" + k: v for k, v in pick_live_ht(live_odds(fid)).items()})
+        except Exception:
+            lv_q = {}
+        bet_form(f, r["minute"], r["gh"], r["ga"], lv_q, bank, live=True, first_half=bool(r.get("mh")))
 
-    # 3) Form
-    if st.toggle("📜 Letzte 5 Spiele & Direktvergleich", key=f"dt_h_{fid}"):
-        history_block(f)
-
+    with t_form:       # letzte 5 Spiele
+        if st.toggle("Letzte 5 Spiele & Direktvergleich laden", key=f"dt_h_{fid}"):
+            history_block(f)
 
 
 def history_charts(pts, title, home, away, fid):
@@ -3240,8 +3247,8 @@ def detail_page(bank):
     SPEED = {"⚡ 15 Sek.": 15, "30 Sek.": 30, "60 Sek.": 60, "Aus": 0}
     wahl = st.radio("Aktualisieren", list(SPEED), horizontal=True, key="dt_speed")
     sec = SPEED[wahl]
-    st.markdown(f'<p class="wr-small" style="margin-top:-6px">{"Neue Daten alle " + str(sec) + " Sek. · ca. " + str(2 * 3600 // sec) + " Abfragen pro Stunde (Pro-Plan: 7.500 pro Tag)" if sec else "Nur beim Öffnen und Neu-Laden"}. '
-                'API-Football aktualisiert Live-Daten etwa alle 15 Sek. – schneller bringt nichts.</p>', unsafe_allow_html=True)
+    st.markdown(f'<p class="wr-small" style="margin-top:-6px">{"ca. " + str(2 * 3600 // sec) + " Abfragen/Std." if sec else "nur beim Öffnen"} · '
+                'API-Football liefert etwa alle 15 Sek. neue Daten</p>', unsafe_allow_html=True)
     frag = getattr(st, "fragment", None)
     def body():
         import time as _t
