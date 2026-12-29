@@ -661,8 +661,8 @@ div[data-testid="stRadio"] div[role="radiogroup"]>label:has(input:checked) p{col
 [data-testid="stRadioOption"] p{font-weight:600;font-size:.95rem;color:var(--mut);margin:0;white-space:nowrap}
 [data-testid="stRadioOption"][data-selected="true"]{background:var(--ink)}
 [data-testid="stRadioOption"][data-selected="true"] p{color:#fff!important}
-[data-testid="stTab"]{padding:9px 14px!important;border-radius:10px!important;white-space:nowrap}
-[data-testid="stTab"] p{font-size:.95rem!important;font-weight:600!important;color:var(--mut)}
+[data-testid="stTab"]{padding:8px 10px!important;border-radius:10px!important;white-space:nowrap}
+[data-testid="stTab"] p{font-size:.9rem!important;font-weight:600!important;color:var(--mut)}
 [data-testid="stTab"][aria-selected="true"]{background:var(--acc)!important}
 [data-testid="stTab"][aria-selected="true"] p{color:#fff!important}
 .stTabs [role="tablist"]{gap:4px!important;background:#fff;border:1px solid var(--line)!important;border-radius:14px;padding:4px!important;overflow-x:auto;border-bottom:1px solid var(--line)!important}
@@ -3169,7 +3169,6 @@ def detail_body(bank):
             st.markdown('<div class="wr-card">Für dieses Spiel gibt es keine Live-Statistik.</div>', unsafe_allow_html=True)
 
     with t_quote:      # Vorab vs. live
-        st.markdown('<div class="wr-h2" style="margin-top:4px">💶 Vor dem Spiel vs. jetzt live</div>', unsafe_allow_html=True)
         pre_vs_live_block(r)
         if r.get("mh"):
             st.markdown('<div class="wr-h2">⏱️ 1. Halbzeit</div>', unsafe_allow_html=True)
