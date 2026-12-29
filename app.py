@@ -685,6 +685,25 @@ div[data-baseweb="select"]>div{background:#fff!important;border-radius:12px!impo
 .stButton>button:not([kind="primary"]):hover{border-color:var(--acc);color:var(--acc)}
 [data-testid="stWidgetLabel"] p{font-size:.8rem!important;text-transform:uppercase;letter-spacing:.06em;color:var(--mut)!important;font-weight:600}
 .wr-card{box-shadow:0 2px 10px rgba(34,26,20,.05)}
+/* --- Übersicht-Karten --- */
+.oc .oc-top{display:flex;align-items:center;gap:8px;font-size:.8rem;color:var(--mut)}
+.oc-min{background:var(--ink);color:#fff;border-radius:7px;padding:2px 8px;font-weight:700;font-family:var(--d);font-size:.95rem}
+.oc-lg{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.oc-tag{border-radius:7px;padding:2px 8px;font-weight:700;font-size:.72rem;text-transform:uppercase;letter-spacing:.04em}
+.oc-tag.go{background:var(--goodbg,#E8F5EC);color:var(--good)}.oc-tag.no{background:var(--badbg,#FBEAEA);color:var(--bad)}
+.oc-score{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:10px;margin:8px 0 10px;font-family:var(--d);font-weight:700;font-size:1.2rem;line-height:1.1}
+.oc-score .h{color:var(--h)}.oc-score .a{color:var(--a);text-align:right}.oc-score b{font-size:1.7rem;color:var(--ink)}
+.oc-tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+.oc-tiles>div{background:#F5F3F0;border-radius:10px;padding:7px 8px;min-width:0}
+.oc-tiles span{display:block;font-size:.68rem;text-transform:uppercase;letter-spacing:.05em;color:var(--mut);font-weight:600}
+.oc-tiles b{display:block;font-size:1.02rem;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.oc-tiles small{display:block;font-size:.72rem;color:var(--mut)}
+.oc-hz{margin-top:8px;padding:6px 9px;border-radius:9px;background:rgba(180,80,26,.08);font-size:.88rem}
+.oc-barlab{display:flex;justify-content:space-between;font-size:.72rem;margin-top:3px;gap:6px}
+.oc-barlab span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.oc-more{margin-top:8px;border-top:1px solid var(--line);padding-top:6px}
+.oc-more summary{cursor:pointer;font-weight:600;font-size:.88rem;color:var(--acc);list-style:none}
+.oc-more summary::-webkit-details-marker{display:none}
 /* --- Leerer Zustand --- */
 .es{background:#fff;border:1px solid var(--line);border-radius:16px;padding:26px 18px;text-align:center;margin:12px 0}
 .es .i{width:64px;height:64px;border-radius:50%;background:var(--midbg);display:grid;place-items:center;margin:0 auto 10px;font-size:30px}
@@ -2282,68 +2301,55 @@ def ov_card(r, with_l5=False):
     f, S = r["f"], r["S"]
     home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
     minute = r["minute"]
-    head = (f'<div class="wr-game" style="font-size:1.25rem"><span class="h">{H(home)}</span> {r["gh"]}:{r["ga"]} <span class="a">{H(away)}</span></div>'
-            f'<div class="wr-meta">{minute}\' · {H(f["league"]["name"])}</div>')
+    fenster = MIN_FROM <= minute <= MIN_TO
+    badge = ('<span class="oc-tag go">Wettfenster</span>' if fenster else
+             '<span class="oc-tag no">zu spät</span>' if minute >= MIN_STOP else "")
+    head = (f'<div class="oc-top"><span class="oc-min">{minute}\'</span><span class="oc-lg">{H(f["league"]["name"])}</span>{badge}</div>'
+            f'<div class="oc-score"><span class="h">{H(home)}</span><b>{r["gh"]}:{r["ga"]}</b><span class="a">{H(away)}</span></div>')
     if not r["has_stats"]:
-        return f'<div class="wr-card">{head}<p class="wr-small">Keine Live-Statistik für dieses Spiel – auf der Spielseite rechnet die App nur mit den Quoten vor dem Spiel (ohne Spielgeschehen).</p></div>'
+        return (f'<div class="wr-card oc">{head}<p class="wr-small" style="margin:6px 0 0">Keine Live-Statistik – auf der Spielseite gibt es nur '
+                'eine Schätzung aus den Quoten vor dem Spiel.</p></div>')
     m = r["m"]
     lam = m["lam"] or 1
-    sh = m["lh"] / lam if m["lam"] else 0.5          # Anteil Heim, wenn ein Tor fällt
+    sh = m["lh"] / lam if m["lam"] else 0.5
     p1, nh, na = r["p1"], r["nh"], r["na"]
-    fav = home if sh >= 0.5 else away
+    icon = "🔥" if p1 >= 0.65 else "⚽" if p1 >= 0.5 else "🧊"
+    tor_col = "var(--good)" if p1 >= 0.65 else "var(--bad)" if p1 < 0.35 else "var(--ink)"
+    nx_team, nx_p = (home, nh) if nh >= na else (away, na)
+    nx_col = "var(--h)" if nh >= na else "var(--a)"
     favp = max(sh, 1 - sh)
-    if favp >= 0.65:
-        besser = f'<b style="color:var({"--h" if sh >= 0.5 else "--a"})">{H(fav)}</b> ist klar besser ({de(favp * 100, 0)} %)'
-    elif favp >= 0.57:
-        besser = f'<b style="color:var({"--h" if sh >= 0.5 else "--a"})">{H(fav)}</b> ist etwas besser ({de(favp * 100, 0)} %)'
-    else:
-        besser = "Beide etwa gleich stark"
-    if p1 >= 0.65:
-        tor = f"Tor fällt sehr wahrscheinlich ({de(p1 * 100, 0)} %)"
-        icon = "🔥"
-    elif p1 >= 0.5:
-        tor = f"Tor eher ja ({de(p1 * 100, 0)} %)"
-        icon = "⚽"
-    elif p1 >= 0.35:
-        tor = f"Tor eher nicht ({de(p1 * 100, 0)} %)"
-        icon = "🧊"
-    else:
-        tor = f"wahrscheinlich kein Tor mehr ({de(p1 * 100, 0)} %)"
-        icon = "🧊"
-    fuer = (f'nächstes Tor eher <b>{H(home if nh >= na else away)}</b> ({de(max(nh, na) * 100, 0)} % · Gegner {de(min(nh, na) * 100, 0)} %'
-            f' · faire Quote {de(1 / max(nh, na)) if max(nh, na) > 0.01 else "–"})'
-            if p1 >= 0.35 else "")
-    fenster = MIN_FROM <= minute <= MIN_TO
-    tag = '<span class="wr-amp go" style="margin-left:6px">Wettfenster</span>' if fenster else ""
+    fav, fav_col = (home, "var(--h)") if sh >= 0.5 else (away, "var(--a)")
+    besser = (f'<b style="color:{fav_col}">{H(fav)}</b><small>{"klar" if favp >= 0.65 else "etwas" if favp >= 0.57 else "gleich"} · {de(favp * 100, 0)} %</small>'
+              if favp >= 0.57 else '<b>ausgeglichen</b><small>beide ähnlich</small>')
+    nxt = (f'<b style="color:{nx_col}">{H(nx_team)}</b><small>{de(nx_p * 100, 0)} % · fair {de(1 / nx_p) if nx_p > 0.01 else "–"}</small>'
+           if p1 >= 0.35 else '<b>–</b><small>kaum noch Tore</small>')
+    tiles = (f'<div class="oc-tiles"><div><span>Noch ein Tor</span><b style="color:{tor_col}">{icon} {de(p1 * 100, 0)} %</b>'
+             f'<small>{"sehr wahrscheinlich" if p1 >= 0.65 else "eher ja" if p1 >= 0.5 else "eher nicht" if p1 >= 0.35 else "wohl keins"}</small></div>'
+             f'<div><span>Nächstes Tor</span>{nxt}</div><div><span>Besser</span>{besser}</div></div>')
     hz = ""
     mh = r.get("mh")
     if mh:
         ph = 1 - mh["p0"]
-        hicon, htxt = (("🔥", "Tor vor der Pause sehr wahrscheinlich") if ph >= 0.6 else ("⚽", "Tor vor der Pause eher ja") if ph >= 0.45
-                       else ("🧊", "Tor vor der Pause eher nicht") if ph >= 0.25 else ("🧊", "vor der Pause wohl kein Tor mehr"))
         lamh = mh["lam"] or 1
         hh, ha_ = mh["lh"] / lamh * ph, mh["la"] / lamh * ph
-        wer = f' · eher <b>{H(home if hh >= ha_ else away)}</b> ({de(max(hh, ha_) * 100, 0)} %)' if ph >= 0.25 else ""
-        htag = ('<span class="wr-amp go" style="margin-left:6px">HZ-Fenster</span>' if 20 <= minute <= 41 else
-                '<span class="wr-amp no" style="margin-left:6px">zu spät</span>' if minute >= 42 else
-                '<span class="wr-amp small" style="margin-left:6px">ab Min. 20</span>')
-        hz = (f'<div style="margin:6px 0 2px;padding:6px 8px;border-radius:8px;background:rgba(180,80,26,.08)">⏱️ <b>1. Halbzeit:</b> {hicon} {htxt} '
-              f'({de(ph * 100, 0)} %){wer}{htag}</div>')
-    elif minute <= 47 and f["fixture"]["status"].get("short") == "HT":
-        hz = '<div class="wr-small">⏱️ Halbzeitpause</div>'
+        win = ("HZ-Fenster" if 20 <= minute <= 41 else "zu spät" if minute >= 42 else "ab Min. 20")
+        hz = (f'<div class="oc-hz">⏱️ <b>1. HZ:</b> Tor noch {de(ph * 100, 0)} %'
+              + (f' · eher <b>{H(home if hh >= ha_ else away)}</b>' if ph >= 0.25 else "") + f' <span class="wr-small">({win})</span></div>')
+    elif f["fixture"]["status"].get("short") == "HT":
+        hz = '<div class="oc-hz">⏱️ Halbzeitpause</div>'
     sot = lambda side: int(S[side].get("Shots on Goal") or 0)
     xg_h, xg_a = S["home"].get("expected_goals"), S["away"].get("expected_goals")
-    xg = f'xG {de(xg_h)}:{de(xg_a)} · ' if xg_h is not None and xg_a is not None else ""
-    mo = " · Druck letzte Min. drin" if m.get("mo") else ""
-    return (f'<div class="wr-card">{head}'
-            + hz
-            + f'<div style="margin:8px 0 4px">{icon} {"<b>Bis Spielende:</b> " if mh else ""}{tor}{tag}</div>'
-            + f'<div>💪 {besser}</div>'
-            + (f'<div>🎯 {fuer}</div>' if fuer else "")
-            + f'<div class="wr-bar" style="margin-top:8px"><i style="width:{nh * 100:.1f}%;background:var(--h)"></i><i style="width:{r["p0"] * 100:.1f}%;background:var(--line)"></i><i style="width:{na * 100:.1f}%;background:var(--a)"></i></div>'
-            f'<div class="wr-small">{H(xg)}Torschüsse {sot("home")}:{sot("away")} · Tempo {de(m["tempo"])}×{H(mo)}</div>'
-            + threat_chart(r, with_l5) + pressure_html(r) + chances_defense_html(r) + '</div>')
-
+    stats = " · ".join(x for x in [f'xG {de(xg_h)}:{de(xg_a)}' if xg_h is not None and xg_a is not None else "",
+                                   f'aufs Tor {sot("home")}:{sot("away")}', f'Tempo {de(m["tempo"])}×',
+                                   "Druck zuletzt ✓" if m.get("mo") else ""] if x)
+    bar = (f'<div class="wr-bar" style="margin-top:10px"><i style="width:{nh * 100:.1f}%;background:var(--h)"></i>'
+           f'<i style="width:{r["p0"] * 100:.1f}%;background:var(--line)"></i><i style="width:{na * 100:.1f}%;background:var(--a)"></i></div>'
+           f'<div class="oc-barlab"><span style="color:var(--h)">{H(home)} {de(nh * 100, 0)} %</span><span>kein Tor {de(r["p0"] * 100, 0)} %</span>'
+           f'<span style="color:var(--a)">{de(na * 100, 0)} % {H(away)}</span></div>')
+    details = threat_chart(r, with_l5) + pressure_html(r) + chances_defense_html(r)
+    more = (details if with_l5 else
+            f'<details class="oc-more"><summary>Grafik & Details ▾</summary>{details}</details>')
+    return (f'<div class="wr-card oc">{head}{tiles}{hz}{bar}<div class="wr-small" style="margin-top:4px">{H(stats)}</div>{more}</div>')
 
 OV_MAX_STATS = 30   # so viele Spiele bekommen Statistik (1 Abfrage pro Spiel und Aktualisierung)
 
@@ -2424,7 +2430,7 @@ def overview_body():
         if not rows:
             st.markdown('<div class="wr-status bad">Gerade passt kein Spiel zum Filter. Die Übersicht prüft automatisch weiter.</div>', unsafe_allow_html=True)
     for r in rows:
-        st.markdown(ov_card(r).replace('<div class="wr-card">', '<div class="wr-card" style="border:2px solid #E0A800">', 1) if r["fid"] in fol else ov_card(r),
+        st.markdown(ov_card(r).replace('<div class="wr-card oc">', '<div class="wr-card oc" style="border:2px solid #E0A800">', 1) if r["fid"] in fol else ov_card(r),
                     unsafe_allow_html=True)
         c1, c2 = st.columns([1, 3])
         with c1:
