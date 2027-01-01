@@ -1012,7 +1012,11 @@ def ui():
     with tab_tri:
         triple_tab(bank)
     with tab_bets:
-        bets_tab(bank)
+        sub_b, sub_acc = st.tabs(["📒 Meine Wetten", "🎯 App-Genauigkeit"])
+        with sub_b:
+            bets_tab(bank)
+        with sub_acc:
+            accuracy_tab()
     with tab_live:
         overview_tab(bank)
     with tab_fit:
@@ -2398,6 +2402,7 @@ def overview_body():
             rows.append(scan_one(f))
         except Exception:
             pass
+    prog_log(rows)
     win = [r for r in rows if r["has_stats"] and MIN_FROM <= r["minute"] <= MIN_TO]
     flt = st.session_state.get("ov_filter", "Alle Spiele")
     n_all = len(rows)
@@ -5604,6 +5609,260 @@ def clv_chip(b):
     if c is None:
         return '<div><span>CLV</span><b style="color:var(--mut)">wartet auf Schluss</b></div>'
     return f'<div><span>CLV</span><b style="color:{"var(--good)" if c > 0 else "var(--bad)"}">{"+" if c >= 0 else ""}{de(c, 1)} %</b></div>'
+
+
+# ---------------- 🎯 Prognose-Protokoll: App-Prognosen speichern & mit echtem Ergebnis vergleichen ----------------
+PROG_PATH = "prognosen.json"
+PROG_CP = [30, 55, 65, 75]          # Messpunkte (Minute)
+PROG_MAX = 4000
+
+
+@st.cache_resource
+def _prog_store():
+    return {"data": {"recs": []}, "sha": None, "loaded": False, "dirty": 0, "last_save": 0.0, "err": None}
+
+
+def prog_get():
+    ps = _prog_store()
+    if not ps["loaded"]:
+        ps["loaded"] = True
+        if GH_TOKEN and DATA_REPO:
+            try:
+                r = requests.get(f"https://api.github.com/repos/{DATA_REPO}/contents/{PROG_PATH}", headers=_gh_headers(), timeout=15)
+                if r.status_code == 200:
+                    import base64
+                    js = r.json()
+                    ps["data"] = json.loads(base64.b64decode(js["content"]).decode("utf-8"))
+                    ps["data"].setdefault("recs", [])
+                    ps["sha"] = js.get("sha")
+                elif r.status_code != 404:
+                    ps["err"] = f"GitHub {r.status_code}"
+            except Exception as e:
+                ps["err"] = str(e)
+    return ps["data"]
+
+
+def prog_save(force=False):
+    import time as _t, base64
+    ps = _prog_store()
+    if not (GH_TOKEN and DATA_REPO) or not ps["dirty"]:
+        return False
+    if not force and _t.time() - ps["last_save"] < 240:      # höchstens alle 4 Min. speichern
+        return False
+    ps["data"]["recs"] = ps["data"]["recs"][-PROG_MAX:]
+    body = {"message": f"Prognosen {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')}",
+            "content": base64.b64encode(json.dumps(ps["data"], ensure_ascii=False, separators=(",", ":")).encode("utf-8")).decode("ascii")}
+    if ps.get("sha"):
+        body["sha"] = ps["sha"]
+    try:
+        r = requests.put(f"https://api.github.com/repos/{DATA_REPO}/contents/{PROG_PATH}", headers=_gh_headers(), json=body, timeout=20)
+        if r.status_code in (200, 201):
+            ps["sha"] = r.json().get("content", {}).get("sha")
+            ps["dirty"], ps["last_save"], ps["err"] = 0, _t.time(), None
+            return True
+        if r.status_code == 409:
+            ps["err"] = "Speicher-Konflikt – wird beim nächsten Mal neu geladen"
+            ps["loaded"] = False
+        else:
+            ps["err"] = f"Speichern fehlgeschlagen: GitHub {r.status_code}"
+    except Exception as e:
+        ps["err"] = str(e)
+    return False
+
+
+def prog_log(rows):
+    """Bei jedem Messpunkt (30/55/65/75') einmal pro Spiel die Prognose der App merken."""
+    try:
+        data = prog_get()
+        have = {(x["fid"], x["cp"]) for x in data["recs"]}
+        ps = _prog_store()
+        for r in rows:
+            if not r.get("has_stats"):
+                continue
+            mi, f, m = r["minute"], r["f"], r["m"]
+            if f["fixture"]["status"].get("short") not in ("1H", "2H"):
+                continue
+            cp = next((c for c in PROG_CP if c <= mi < c + 10), None)
+            if cp is None or (r["fid"], cp) in have:
+                continue
+            o = m["o"]
+            g = r["gh"] + r["ga"]
+            po25 = p_model(m, "Over/Under", "Over", "2.5") if g <= 2 else None
+            data["recs"].append({
+                "fid": r["fid"], "cp": cp, "min": mi, "t": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M"),
+                "lg": f["league"].get("name", ""), "lid": f["league"].get("id"), "top": f["league"].get("id") in TOP_LIGEN,
+                "h": f["teams"]["home"]["name"], "a": f["teams"]["away"]["name"], "gh": r["gh"], "ga": r["ga"],
+                "p1": round(r["p1"], 4), "nh": round(r["nh"], 4), "na": round(r["na"], 4),
+                "pH": round(o["pH"], 4), "pD": round(o["pD"], 4), "pA": round(o["pA"], 4),
+                "po25": round(po25, 4) if po25 is not None else None, "tempo": round(m.get("tempo") or 1, 3), "st": "offen"})
+            have.add((r["fid"], cp))
+            ps["dirty"] += 1
+        prog_save()
+    except Exception:
+        pass
+
+
+def prog_settle(max_fix=60):
+    """Offene Prognosen mit dem Endergebnis abgleichen (nach Abpfiff)."""
+    data = prog_get()
+    open_f = []
+    now = datetime.now(timezone.utc)
+    for x in data["recs"]:
+        if x["st"] == "offen" and x["fid"] not in open_f:
+            try:
+                age = (now - datetime.strptime(x["t"], "%Y-%m-%dT%H:%M").replace(tzinfo=timezone.utc)).total_seconds() / 60
+            except Exception:
+                age = 999
+            if age >= 100 - (x["min"] or 0) * 0.9:       # frühestens ungefähr nach Abpfiff
+                open_f.append(x["fid"])
+    done = 0
+    for fid in open_f[:max_fix]:
+        try:
+            fx = fixture_by_id(fid)
+        except Exception:
+            continue
+        if not fx:
+            continue
+        short = (fx.get("fixture", {}).get("status") or {}).get("short", "")
+        if short in ("PST", "CANC", "ABD", "AWD", "WO"):
+            for x in data["recs"]:
+                if x["fid"] == fid and x["st"] == "offen":
+                    x["st"] = "ungültig"
+            done += 1
+            continue
+        if short not in ("FT", "AET", "PEN"):
+            continue
+        ft = (fx.get("score") or {}).get("fulltime") or {}
+        if ft.get("home") is None:
+            continue
+        H_, A_ = int(ft["home"]), int(ft["away"])
+        goals = _goal_events(fx)
+        hid = fx["teams"]["home"]["id"]
+        for x in data["recs"]:
+            if x["fid"] != fid or x["st"] != "offen":
+                continue
+            g0 = x["gh"] + x["ga"]
+            x["ft"] = [H_, A_]
+            x["goal"] = int(H_ + A_ > g0)
+            nxt = None
+            if x["goal"] and len(goals) > g0:
+                tid = (goals[g0].get("team") or {}).get("id")
+                if tid is not None:
+                    nxt = "h" if tid == hid else "a"
+            x["next"] = nxt
+            x["o25"] = int(H_ + A_ >= 3) if x.get("po25") is not None else None
+            x["res"] = "H" if H_ > A_ else "A" if A_ > H_ else "D"
+            x["st"] = "fertig"
+            _prog_store()["dirty"] += 1
+        done += 1
+    if done:
+        prog_save(force=True)
+    return done
+
+
+def _calib_rows(pairs, width=0.1, min_n=5):
+    """pairs = [(vorhersage 0..1, eingetroffen 0/1)] -> Tabellen-Zeilen je 10-%-Bereich"""
+    out = []
+    for i in range(int(1 / width)):
+        lo, hi = i * width, (i + 1) * width
+        b = [(p, y) for p, y in pairs if lo <= p < hi or (hi >= 1 and p == 1)]
+        if len(b) < min_n:
+            continue
+        ap = sum(p for p, _ in b) / len(b)
+        ay = sum(y for _, y in b) / len(b)
+        out.append((lo, hi, len(b), ap, ay))
+    return out
+
+
+def _calib_html(title, pairs, expl):
+    if not pairs:
+        return f'<div class="wr-card"><b>{H(title)}</b><p class="wr-small" style="margin:4px 0 0">Noch keine fertigen Spiele.</p></div>'
+    n = len(pairs)
+    ap = sum(p for p, _ in pairs) / n
+    ay = sum(y for _, y in pairs) / n
+    brier = sum((p - y) ** 2 for p, y in pairs) / n
+    rows = ""
+    for lo, hi, k, bp, by in _calib_rows(pairs):
+        d = (by - bp) * 100
+        v = ("✅ passt" if abs(d) <= 5 else ("⚠️ " if abs(d) <= 10 else "❌ ") + ("App zu sicher" if d < 0 else "App zu vorsichtig"))
+        col = "var(--good)" if abs(d) <= 5 else "#B07800" if abs(d) <= 10 else "var(--bad)"
+        rows += (f'<div style="display:grid;grid-template-columns:76px 46px 1fr 1fr;gap:6px;padding:6px 0;border-top:1px solid var(--line);font-size:.9rem">'
+                 f'<b>{int(lo * 100)}–{int(hi * 100)} %</b><span class="wr-small">{k}×</span>'
+                 f'<span>App {de(bp * 100, 0)} % → echt <b>{de(by * 100, 0)} %</b></span><b style="color:{col};text-align:right">{v}</b></div>')
+    if not rows:
+        rows = '<p class="wr-small" style="margin:6px 0 0">Für die Tabelle braucht es mind. 5 Spiele pro Bereich.</p>'
+    d = (ay - ap) * 100
+    return (f'<div class="wr-card"><b>{H(title)}</b> <span class="wr-small">· {n} Prognosen</span>'
+            f'<div class="wr-small" style="margin:4px 0 6px">{H(expl)}</div>'
+            f'<div class="wr-chips"><div><span>App im Schnitt</span><b>{de(ap * 100, 0)} %</b></div><div><span>Wirklich</span><b>{de(ay * 100, 0)} %</b></div>'
+            f'<div><span>Abweichung</span><b style="color:{"var(--good)" if abs(d) <= 4 else "var(--bad)"}">{("+" if d >= 0 else "") + de(d, 1)} %</b></div>'
+            f'<div><span>Brier</span><b>{de(brier, 3)}</b></div></div>{rows}</div>')
+
+
+def accuracy_tab():
+    data = prog_get()
+    ps = _prog_store()
+    if not (GH_TOKEN and DATA_REPO):
+        st.markdown('<div class="wr-status bad">⚠️ Ohne <b>GITHUB_TOKEN</b> + <b>DATA_REPO</b> gehen die Prognosen beim App-Neustart verloren. '
+                    'Für echte Auswertung (viele Spiele über Tage) den privaten Daten-Speicher einrichten.</div>', unsafe_allow_html=True)
+    elif ps.get("err"):
+        st.markdown(f'<div class="wr-status bad">Speicher-Problem: {H(ps["err"])}</div>', unsafe_allow_html=True)
+    if st.button("🔄 Ergebnisse abgleichen", key="prog_settle", use_container_width=True):
+        fixture_by_id.clear()
+    with st.spinner("Gleiche beendete Spiele ab …"):
+        prog_settle()
+    recs = data["recs"]
+    fin = [x for x in recs if x["st"] == "fertig"]
+    n_open = sum(1 for x in recs if x["st"] == "offen")
+    st.markdown(f'<div class="wr-card"><div class="wr-chips"><div><span>Gespeichert</span><b>{len(recs)}</b></div>'
+                f'<div><span>Ausgewertet</span><b>{len(fin)}</b></div><div><span>Warten auf Abpfiff</span><b>{n_open}</b></div>'
+                f'<div><span>Spiele</span><b>{len({x["fid"] for x in fin})}</b></div></div>'
+                '<p class="wr-small" style="margin:6px 0 0">Die App merkt sich automatisch ihre Prognose in Minute 30, 55, 65 und 75 – '
+                'immer wenn die Live-Übersicht offen ist (auch ohne Wette). Nach Abpfiff wird verglichen. Aussagekräftig ab ca. 100 ausgewerteten Prognosen.</p></div>',
+                unsafe_allow_html=True)
+    if not fin:
+        return
+    c1, c2 = st.columns(2)
+    with c1:
+        cp_sel = st.selectbox("Minute", ["Alle", "30'", "55'", "65'", "75'"], key="acc_cp")
+    with c2:
+        lg_sel = st.selectbox("Ligen", ["Alle", "Nur Top-Ligen", "Ohne Top-Ligen"], key="acc_lg")
+    sel = [x for x in fin if (cp_sel == "Alle" or x["cp"] == int(cp_sel[:-1]))
+           and (lg_sel == "Alle" or (x.get("top") if lg_sel == "Nur Top-Ligen" else not x.get("top")))]
+    if not sel:
+        st.info("Keine Prognosen für diese Auswahl.")
+        return
+    html = _calib_html("⚽ Fällt noch ein Tor?", [(x["p1"], x["goal"]) for x in sel],
+                       "Wie oft ist wirklich noch ein Tor gefallen, wenn die App X % gesagt hat?")
+    ng = [(max(x["nh"], x["na"]) / (x["nh"] + x["na"]), int(x["next"] == ("h" if x["nh"] >= x["na"] else "a")))
+          for x in sel if x.get("next") and (x["nh"] + x["na"]) > 0]
+    html += _calib_html("🎯 Nächstes Tor (Favorit der App)", ng, "Nur Spiele, in denen noch ein Tor fiel: Hat das Team getroffen, das die App vorne sah?")
+    o25 = [(x["po25"], x["o25"]) for x in sel if x.get("po25") is not None and x.get("o25") is not None]
+    html += _calib_html("📈 Über 2,5 Tore", o25, "Nur Messpunkte, an denen Über 2,5 noch offen war.")
+    fav = []
+    for x in sel:
+        pr = {"H": x["pH"], "D": x["pD"], "A": x["pA"]}
+        k = max(pr, key=pr.get)
+        fav.append((pr[k], int(x.get("res") == k)))
+    html += _calib_html("🏆 Endergebnis (wahrscheinlichster Ausgang)", fav, "Ist der Ausgang eingetreten, den die App am wahrscheinlichsten fand?")
+    st.markdown(html, unsafe_allow_html=True)
+    # pro Minute: Tor-Prognose
+    by_cp = ""
+    for cp in PROG_CP:
+        b = [x for x in fin if x["cp"] == cp and (lg_sel == "Alle" or (x.get("top") if lg_sel == "Nur Top-Ligen" else not x.get("top")))]
+        if len(b) >= 5:
+            ap = sum(x["p1"] for x in b) / len(b)
+            ay = sum(x["goal"] for x in b) / len(b)
+            by_cp += f'<div style="display:flex;justify-content:space-between;padding:5px 0;border-top:1px solid var(--line)"><b>{cp}\'</b><span>App {de(ap * 100, 0)} % · echt <b>{de(ay * 100, 0)} %</b> · {len(b)}×</span></div>'
+    if by_cp:
+        st.markdown(f'<div class="wr-card"><b>⏱️ „Noch ein Tor“ je Minute</b>{by_cp}</div>', unsafe_allow_html=True)
+    st.markdown('<p class="wr-small"><b>So liest du es:</b> ✅ = App liegt höchstens 5 % daneben · ⚠️ 5–10 % · ❌ mehr als 10 %. '
+                '„App zu sicher“ = es trat seltener ein als vorhergesagt. Brier = Gesamtfehler (kleiner ist besser, 0,25 = Münzwurf). '
+                'Schick mir nach 1–2 Wochen einen Screenshot, dann justiere ich das Modell nach.</p>', unsafe_allow_html=True)
+    csv = "Datum;Liga;Heim;Gast;Minute;Stand;Noch Tor %;Nächstes Heim %;Nächstes Gast %;Über2,5 %;Endstand;Tor gefallen;Nächstes\n" + "\n".join(
+        f'{x["t"][:10]};{x["lg"]};{x["h"]};{x["a"]};{x["cp"]};{x["gh"]}:{x["ga"]};{de(x["p1"] * 100, 0)};{de(x["nh"] * 100, 0)};{de(x["na"] * 100, 0)};'
+        f'{de(x["po25"] * 100, 0) if x.get("po25") is not None else ""};{x["ft"][0]}:{x["ft"][1]};{x["goal"]};{x.get("next") or ""}' for x in fin)
+    st.download_button("⬇️ Prognosen als CSV", csv.encode("utf-8-sig"), "prognosen.csv", "text/csv", use_container_width=True)
 
 
 def bets_tab(bank):
