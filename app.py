@@ -5794,7 +5794,7 @@ def _calib_html(title, pairs, expl):
     d = (ay - ap) * 100
     return (f'<div class="wr-card"><b>{H(title)}</b> <span class="wr-small">· {n} Prognosen</span>'
             f'<div class="wr-small" style="margin:4px 0 6px">{H(expl)}</div>'
-            f'<div class="wr-chips"><div><span>App im Schnitt</span><b>{de(ap * 100, 0)} %</b></div><div><span>Wirklich</span><b>{de(ay * 100, 0)} %</b></div>'
+            f'<div class="wr-chips" style="grid-template-columns:repeat(2,1fr)"><div><span>App im Schnitt</span><b>{de(ap * 100, 0)} %</b></div><div><span>Wirklich</span><b>{de(ay * 100, 0)} %</b></div>'
             f'<div><span>Abweichung</span><b style="color:{"var(--good)" if abs(d) <= 4 else "var(--bad)"}">{("+" if d >= 0 else "") + de(d, 1)} %</b></div>'
             f'<div><span>Brier</span><b>{de(brier, 3)}</b></div></div>{rows}</div>')
 
@@ -5814,7 +5814,7 @@ def accuracy_tab():
     recs = data["recs"]
     fin = [x for x in recs if x["st"] == "fertig"]
     n_open = sum(1 for x in recs if x["st"] == "offen")
-    st.markdown(f'<div class="wr-card"><div class="wr-chips"><div><span>Gespeichert</span><b>{len(recs)}</b></div>'
+    st.markdown(f'<div class="wr-card"><div class="wr-chips" style="grid-template-columns:repeat(2,1fr)"><div><span>Gespeichert</span><b>{len(recs)}</b></div>'
                 f'<div><span>Ausgewertet</span><b>{len(fin)}</b></div><div><span>Warten auf Abpfiff</span><b>{n_open}</b></div>'
                 f'<div><span>Spiele</span><b>{len({x["fid"] for x in fin})}</b></div></div>'
                 '<p class="wr-small" style="margin:6px 0 0">Die App merkt sich automatisch ihre Prognose in Minute 30, 55, 65 und 75 – '
