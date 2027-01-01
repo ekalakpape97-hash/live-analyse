@@ -196,8 +196,8 @@ def outcome(lh, la, gh, ga):
     return {"pH": pH / z, "pD": pD / z, "pA": pA / z, "tot": [x / z for x in tot], "btts": btts / z}
 
 
-def model_from_pre(pre, minute, gh, ga):
-    """Ersatz-Modell ohne Live-Statistik: Teamstärke aus den Quoten VOR dem Spiel, hochgerechnet auf die Restzeit."""
+def fit_strength(pre):
+    """Vorab-Quoten (1/X/2 + Über/Unter 2,5) -> erwartete Tore pro Team für 90 Min. (Heim, Gast)"""
     if not pre or not all(pre.get(k) for k in ("1", "X", "2")):
         return None
     s1 = sum(1 / pre[k] for k in ("1", "X", "2"))
@@ -206,27 +206,34 @@ def model_from_pre(pre, minute, gh, ga):
     if pre.get("O2.5") and pre.get("U2.5"):
         s2 = 1 / pre["O2.5"] + 1 / pre["U2.5"]
         to = (1 / pre["O2.5"]) / s2
-    best, bl = None, None
-    for i in range(2, 46, 2):
-        for j in range(2, 46, 2):
-            lh, la = i / 10, j / 10
-            o = outcome(lh, la, 0, 0)
-            err = (o["pH"] - t1["1"]) ** 2 + (o["pD"] - t1["X"]) ** 2 + (o["pA"] - t1["2"]) ** 2
-            if to is not None:
-                err += (1 - sum(o["tot"][:3]) - to) ** 2
-            if best is None or err < best:
-                best, bl = err, (lh, la)
-    for i in range(int(bl[0] * 10) - 2, int(bl[0] * 10) + 3):     # Feinsuche
-        for j in range(int(bl[1] * 10) - 2, int(bl[1] * 10) + 3):
-            if i < 1 or j < 1:
-                continue
-            lh, la = i / 10, j / 10
-            o = outcome(lh, la, 0, 0)
-            err = (o["pH"] - t1["1"]) ** 2 + (o["pD"] - t1["X"]) ** 2 + (o["pA"] - t1["2"]) ** 2
-            if to is not None:
-                err += (1 - sum(o["tot"][:3]) - to) ** 2
-            if err < best:
-                best, bl = err, (lh, la)
+    def err(lh, la):
+        o = outcome(lh, la, 0, 0)
+        e = (o["pH"] - t1["1"]) ** 2 + (o["pD"] - t1["X"]) ** 2 + (o["pA"] - t1["2"]) ** 2
+        return e + ((1 - sum(o["tot"][:3]) - to) ** 2 if to is not None else 0)
+    best = min(((err(i / 10, j / 10), i, j) for i in range(2, 46, 2) for j in range(2, 46, 2)))
+    bi, bj = best[1], best[2]
+    best = min(((err(i / 10, j / 10), i, j) for i in range(max(1, bi - 2), bi + 3) for j in range(max(1, bj - 2), bj + 3)))
+    return best[1] / 10, best[2] / 10
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def pre_prior(fid):
+    """Teamstärke aus den Vorab-Quoten (Pinnacle bevorzugt) – ändert sich nach Anpfiff nicht mehr, daher lange gecacht."""
+    try:
+        pre = pick_pre(prematch_odds(fid))
+    except Exception:
+        return None
+    st_ = fit_strength(pre)
+    if not st_:
+        return None
+    return {"lh": st_[0], "la": st_[1], "src": pre.get("src", "")}
+
+
+def model_from_pre(pre, minute, gh, ga):
+    """Ersatz-Modell ohne Live-Statistik: Teamstärke aus den Quoten VOR dem Spiel, hochgerechnet auf die Restzeit."""
+    bl = fit_strength(pre)
+    if not bl:
+        return None
     minute = max(1, min(minute, 120))
     end = 95 if minute < 90 else minute + 4
     cum = lambda t: t + 0.3 * t * t / 90
@@ -292,25 +299,39 @@ def model(minute, gh, ga, S, fid=None):
     h, a = S["home"], S["away"]
     g = lambda d, k: d.get(k) or 0
     parts, notes = [], []
+    # Ausgangspunkt: Teamstärke aus den Vorab-Quoten (sonst Liga-Schnitt)
+    prior = None
+    if fid is not None:
+        try:
+            prior = pre_prior(fid)
+        except Exception:
+            prior = None
+    if prior and 0.8 <= prior["lh"] + prior["la"] <= 5.5:
+        base = prior["lh"] + prior["la"]
+        prior_share = prior["lh"] / base
+        notes.append(f"Vorab-Stärke ({prior['src'] or 'Quoten'}): {de(prior['lh'], 1)} : {de(prior['la'], 1)} Tore/90")
+    else:
+        prior, base, prior_share = None, LIGA_TORE, 0.53
+    k_b = base / LIGA_TORE                           # Erwartung für dieses Spiel relativ zum Schnitt
     xg_h, xg_a = h.get("expected_goals"), a.get("expected_goals")
     if xg_h is not None and xg_a is not None:
         rate = (xg_h + xg_a) / minute * 90
-        parts.append((rate / LIGA_TORE, 0.5))
+        parts.append((rate / base, 0.5))
         notes.append(f"xG {de(xg_h)} : {de(xg_a)}")
     sot = g(h, "Shots on Goal") + g(a, "Shots on Goal")
     if minute >= 10:
-        parts.append(((sot / minute * 90) / 8.5, 0.35))
+        parts.append(((sot / minute * 90) / (8.5 * k_b), 0.35))
         shots = g(h, "Total Shots") + g(a, "Total Shots")
-        parts.append(((shots / minute * 90) / 24, 0.1))
+        parts.append(((shots / minute * 90) / (24 * k_b ** 0.5), 0.1))
         box = g(h, "Shots insidebox") + g(a, "Shots insidebox")
         if box:
-            parts.append(((box / minute * 90) / 15, 0.15))
+            parts.append(((box / minute * 90) / (15 * k_b ** 0.7), 0.15))
     mo = momentum(fid, minute, S)
     if mo:
         dd, win = mo["d"], mo["win"]
         if dd["home"]["xg"] is not None and dd["away"]["xg"] is not None:
-            parts.append((((dd["home"]["xg"] + dd["away"]["xg"]) / win * 90) / LIGA_TORE, 0.35))
-        parts.append((((dd["home"]["sot"] + dd["away"]["sot"]) / win * 90) / 8.5, 0.25))
+            parts.append((((dd["home"]["xg"] + dd["away"]["xg"]) / win * 90) / base, 0.35))
+        parts.append((((dd["home"]["sot"] + dd["away"]["sot"]) / win * 90) / (8.5 * k_b), 0.25))
         notes.append(f"Druck letzte {win} Min.: Torschüsse {dd['home']['sot']:.0f}:{dd['away']['sot']:.0f}"
                      + (f", xG {de(dd['home']['xg'])}:{de(dd['away']['xg'])}" if dd["home"]["xg"] is not None and dd["away"]["xg"] is not None else ""))
     tempo = 1.0
@@ -339,23 +360,30 @@ def model(minute, gh, ga, S, fid=None):
             sh.append((dh["xg"] / (dh["xg"] + da["xg"]), 0.35))
         elif dh["sot"] + da["sot"] > 0:
             sh.append((dh["sot"] / (dh["sot"] + da["sot"]), 0.25))
-    share = 0.53
+    share = prior_share
     if sh:
         w = sum(x[1] for x in sh)
         live_share = sum(x[0] * x[1] for x in sh) / w
-        share = 0.4 * 0.53 + 0.6 * (0.5 + (live_share - 0.5) * 0.8)
+        wp = (0.55 - 0.25 * min(minute, 90) / 90) if prior else 0.4   # Vorab-Stärke zählt am Anfang mehr
+        share = wp * prior_share + (1 - wp) * (0.5 + (live_share - 0.5) * 0.8)
     # Spielstand: wer knapp hinten liegt, drückt am Ende; bei 2+ Toren Vorsprung wird es ruhiger
     diff = gh - ga
     if minute >= 65 and abs(diff) == 1:
         tempo *= 1.08
         share += -0.05 if diff > 0 else 0.05
         notes.append("knapper Spielstand – der Verlierer drückt")
-    elif minute >= 60 and abs(diff) >= 2:
+    if prior and minute >= 60 and diff != 0:
+        trail_share = prior_share if diff < 0 else 1 - prior_share
+        if trail_share >= 0.6:                         # der Favorit liegt hinten -> noch mehr Druck
+            tempo *= 1.05
+            share += 0.03 if diff < 0 else -0.03
+            notes.append("Favorit liegt hinten – macht Druck")
+    if minute >= 60 and abs(diff) >= 2:
         tempo *= 0.9
         notes.append("klarer Vorsprung – Spiel wird oft ruhiger")
     tempo = min(max(tempo, 0.5), 1.8)
     share = min(max(share, 0.1), 0.9)
-    lam = LIGA_TORE * frac * tempo
+    lam = base * frac * tempo
     rh, ra = int(g(h, "Red Cards")), int(g(a, "Red Cards"))
     lh = lam * share * (0.75 ** rh) * (1.2 ** ra)
     la = lam * (1 - share) * (0.75 ** ra) * (1.2 ** rh)
@@ -367,7 +395,7 @@ def model(minute, gh, ga, S, fid=None):
     pts = (minute >= 30) + (shots_all >= 10) + (xg_h is not None and xg_a is not None) + (mo is not None)
     sicher = "hoch" if pts >= 3 else "mittel" if pts == 2 else "niedrig"
     return {"lh": lh, "la": la, "lam": lh + la, "o": o, "p0": o["tot"][0], "tempo": tempo, "share": share,
-            "g": gh + ga, "notes": notes, "sot": sot, "mo": mo, "sicher": sicher}
+            "g": gh + ga, "notes": notes, "sot": sot, "mo": mo, "sicher": sicher, "base": base, "prior": prior}
 
 
 def p_model(m, market, value, handicap):
@@ -416,7 +444,7 @@ def model_ht(minute, gh, ga, m):
     minute = max(1, min(minute, 46))
     cum = lambda t: t + 0.3 * t * t / 90
     frac = max(0.0, (cum(47) - cum(minute)) / cum(95))
-    lam = LIGA_TORE * frac * m["tempo"]
+    lam = m.get("base", LIGA_TORE) * frac * m["tempo"]
     sh = m["lh"] / m["lam"] if m["lam"] else 0.53
     lh, la = lam * sh, lam * (1 - sh)
     o = outcome(lh, la, gh, ga)
