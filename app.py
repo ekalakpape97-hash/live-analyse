@@ -779,6 +779,7 @@ div[data-testid="stForm"] .stButton>button,div[data-testid="stFormSubmitButton"]
 .wr-status{border-radius:10px;padding:10px 12px;font-weight:600;margin:10px 0}
 .wr-status.bad{background:var(--badbg);color:var(--bad)}
 .wr-status.warn{background:#FBF1DC;color:#8A5A00;font-weight:500}
+.wr-status.good{background:#E8F5EC;color:var(--good)}
 .wr-stat{display:grid;grid-template-columns:3em minmax(0,1fr) 3em;gap:8px;align-items:center;margin:8px 0;font-variant-numeric:tabular-nums}
 .wr-stat .n{font-weight:700}.wr-stat .n:last-child{text-align:right}
 .wr-stat .bar{display:grid;grid-template-columns:1fr 1fr;gap:3px}.wr-stat .bar small{grid-column:1/-1;text-align:center;color:var(--mut);font-size:.8rem}
@@ -3880,7 +3881,224 @@ def tips_body(bank):
                 'Keine Garantie – max. 3 Wetten am Tag, Stopp nach 3 Verlusten. Wetten ab 18.</p>', unsafe_allow_html=True)
 
 
+# ---------------- 📷 Quoten-Screenshot prüfen (KI liest Betano-Screenshot, App rechnet Value) ----------------
+SCAN_PROMPT = """Du liest einen Screenshot einer Sportwetten-App (meist Betano, Fußball). Antworte NUR mit JSON, ohne Erklärung:
+{"home": "Heimteam", "away": "Gastteam", "minute": Zahl oder null, "score": "1:0" oder null, "bookmaker": "Name oder null",
+ "odds": [{"market": "1X2|OU|NG|BTTS|DC", "sel": "...", "line": Zahl oder null, "odd": Dezimalquote, "text": "Originaltext"}]}
+Regeln: 1X2: sel = "1" (Heim), "X" (Unentschieden), "2" (Gast). OU = Über/Unter Tore im ganzen Spiel: sel = "O" oder "U", line = z. B. 2.5.
+NG = nächstes Tor / Tor Nr. X: sel = "1" (Heim), "0" (kein Tor), "2" (Gast). BTTS = beide treffen: sel = "Y" oder "N".
+DC = doppelte Chance: sel = "1X", "X2" oder "12". Halbzeit-, Ecken-, Karten-, Spieler- und Handicap-Märkte weglassen.
+Quoten mit Komma als Dezimalzahl mit Punkt schreiben (1,85 -> 1.85). Nur Werte, die wirklich im Bild stehen."""
+
+
+def _json_from(txt):
+    m_ = re.search(r"\{.*\}", txt or "", re.S)
+    if not m_:
+        raise RuntimeError("Die KI hat keine lesbaren Daten geliefert.")
+    return json.loads(m_.group(0))
+
+
+def vision_extract(img, mime):
+    import base64, time
+    b64 = base64.b64encode(img).decode("ascii")
+    if GEMINI_KEY:
+        last = ""
+        for mdl in [GEMINI_MODEL] + [x for x in ("gemini-flash-latest", "gemini-flash-lite-latest") if x != GEMINI_MODEL]:
+            for attempt in range(2):
+                try:
+                    r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent", timeout=90,
+                                      headers={"x-goog-api-key": GEMINI_KEY, "content-type": "application/json"},
+                                      json={"contents": [{"role": "user", "parts": [{"text": SCAN_PROMPT}, {"inline_data": {"mime_type": mime, "data": b64}}]}],
+                                            "generationConfig": {"responseMimeType": "application/json", "temperature": 0}})
+                except requests.RequestException as e:
+                    last = str(e)
+                    time.sleep(1.5)
+                    continue
+                if r.status_code in (429, 500, 502, 503, 504):
+                    last = f"{mdl}: {r.status_code}"
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                if r.status_code == 404:
+                    last = f"{mdl}: nicht gefunden"
+                    break
+                if r.status_code >= 400:
+                    raise RuntimeError(f"Gemini-API {r.status_code}: {r.text[:200]}")
+                parts = (((r.json().get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
+                return _json_from("".join(p.get("text", "") for p in parts if not p.get("thought")))
+        raise RuntimeError(f"Gemini ist gerade überlastet – in 1–2 Minuten noch mal versuchen. [{last}]")
+    if CLAUDE_KEY:
+        r = requests.post("https://api.anthropic.com/v1/messages", timeout=90,
+                          headers={"x-api-key": CLAUDE_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"},
+                          json={"model": CLAUDE_MODEL, "max_tokens": 1500, "messages": [{"role": "user", "content": [
+                              {"type": "image", "source": {"type": "base64", "media_type": mime, "data": b64}}, {"type": "text", "text": SCAN_PROMPT}]}]})
+        if r.status_code >= 400:
+            raise RuntimeError(f"Claude-API {r.status_code}: {r.text[:200]}")
+        return _json_from("".join(b.get("text", "") for b in r.json().get("content", []) if b.get("type") == "text"))
+    raise RuntimeError("Kein KI-Key eingetragen (GEMINI_API_KEY in den Streamlit-Secrets – gratis bei Google AI Studio).")
+
+
+def scan_find_fixture(home, away):
+    best, bf = 0, None
+    pools = []
+    try:
+        pools.append(live_fixtures())
+    except Exception:
+        pass
+    for off in (0, 1):
+        try:
+            pools.append(fixtures_by_date(berlin_today(off)))
+        except Exception:
+            pass
+    for pool in pools:
+        for f in pool:
+            sh = _name_sim(home or "", f["teams"]["home"]["name"])
+            sa = _name_sim(away or "", f["teams"]["away"]["name"])
+            if min(sh, sa) >= 0.5 and sh + sa > best:
+                best, bf = sh + sa, f
+        if bf:
+            return bf
+    return None
+
+
+def _scan_label(o, home, away):
+    mk, sel, ln = o.get("market"), str(o.get("sel")), o.get("line")
+    if mk == "1X2":
+        return {"1": f"Sieg {home}", "X": "Unentschieden", "2": f"Sieg {away}"}.get(sel, sel)
+    if mk == "OU":
+        return ("Über " if sel == "O" else "Unter ") + (de(float(ln), 1) if ln is not None else "?") + " Tore"
+    if mk == "NG":
+        return {"1": f"Nächstes Tor {home}", "0": "Kein Tor mehr", "2": f"Nächstes Tor {away}"}.get(sel, sel)
+    if mk == "BTTS":
+        return "Beide treffen: " + ("Ja" if sel == "Y" else "Nein")
+    if mk == "DC":
+        return f"Doppelte Chance {sel}"
+    return o.get("text") or "?"
+
+
+def _scan_p_live(m, o):
+    mk, sel, ln = o.get("market"), str(o.get("sel")), o.get("line")
+    if mk == "1X2":
+        return p_model(m, "Match Winner", {"1": "home", "X": "draw", "2": "away"}.get(sel, ""), None)
+    if mk == "OU" and ln is not None:
+        return p_model(m, "Over/Under", "Over" if sel == "O" else "Under", str(ln))
+    if mk == "NG":
+        return p_model(m, "Next Goal", {"1": "Home", "0": "No Goal", "2": "Away"}.get(sel, ""), None)
+    if mk == "BTTS":
+        return p_model(m, "Both Teams Score", "Yes" if sel == "Y" else "No", None)
+    if mk == "DC":
+        return p_model(m, "Double Chance", sel, None)
+    return None
+
+
+def scan_section(bank):
+    with st.expander("📷 Quoten-Screenshot prüfen", expanded=False):
+        st.markdown('<p class="wr-small" style="margin-top:0">Screenshot vom Spiel bei Betano (oder einem anderen Buchmacher) hochladen – '
+                    'die KI liest Spiel und Quoten, die App rechnet Chance, Abstand zum Markt und Value nach deinen Regeln.</p>', unsafe_allow_html=True)
+        up = st.file_uploader("Screenshot", type=["png", "jpg", "jpeg", "webp"], key="scan_up", label_visibility="collapsed")
+        if not up:
+            return
+        go = st.button("🔍 Screenshot analysieren", type="primary", use_container_width=True, key="scan_go")
+        key = f"scan_{up.name}_{up.size}"
+        if go:
+            try:
+                with st.spinner("KI liest den Screenshot …"):
+                    st.session_state[key] = vision_extract(up.getvalue(), up.type or "image/png")
+            except Exception as e:
+                st.error(str(e))
+                return
+        data = st.session_state.get(key)
+        if not data:
+            return
+        odds = [o for o in (data.get("odds") or []) if fnum(o.get("odd")) and fnum(o.get("odd")) > 1]
+        for o in odds:
+            o["odd"] = fnum(o["odd"])
+            if o.get("line") is not None:
+                o["line"] = fnum(o["line"])
+        f = scan_find_fixture(data.get("home"), data.get("away"))
+        home = f["teams"]["home"]["name"] if f else (data.get("home") or "Heim")
+        away = f["teams"]["away"]["name"] if f else (data.get("away") or "Gast")
+        st.markdown(f'<div class="wr-card"><b>Erkannt:</b> {H(data.get("home") or "?")} – {H(data.get("away") or "?")}'
+                    f'{" · " + H(str(data.get("score"))) if data.get("score") else ""}{" · " + str(data.get("minute")) + chr(39) if data.get("minute") else ""}'
+                    f' · {len(odds)} Quoten{" · " + H(data.get("bookmaker")) if data.get("bookmaker") else ""}<br>'
+                    + (f'<span class="wr-small">Zugeordnet: {H(home)} – {H(away)} ({H(f["league"].get("name", ""))})</span>' if f else
+                       '<span class="wr-small" style="color:var(--bad)">Spiel nicht in den heutigen/live Spielen gefunden – nur Marge wird gezeigt.</span>')
+                    + '</div>', unsafe_allow_html=True)
+        if not odds:
+            st.warning("Keine passenden Quoten erkannt (nur Sieg, Über/Unter, nächstes Tor, beide treffen, doppelte Chance werden gelesen).")
+            return
+        # Markt-Chance je Gruppe aus dem Screenshot selbst (ohne Marge)
+        grp = {}
+        for o in odds:
+            grp.setdefault((o["market"], o.get("line")), []).append(o)
+        need = {"1X2": 3, "OU": 2, "BTTS": 2, "NG": 2}
+        for (mk, ln), lst in grp.items():
+            s_ = sum(1 / o["odd"] for o in lst)
+            if mk in need and len(lst) >= need[mk] and 0.98 < s_ < 1.35:
+                for o in lst:
+                    o["p_mk"] = (1 / o["odd"]) / s_
+                    o["marge"] = (s_ - 1) * 100
+        live = f and f["fixture"]["status"].get("short") in ("1H", "2H", "HT", "ET")
+        mode, r = None, None
+        if live:
+            r = scan_one(f)
+            if r.get("has_stats"):
+                mode = "Statistik"
+                ng_2way = not any(o["market"] == "NG" and str(o["sel"]) == "0" for o in odds)
+                for o in odds:
+                    p = _scan_p_live(r["m"], o)
+                    if p is not None and o["market"] == "NG" and ng_2way and str(o["sel"]) != "0" and (1 - r["m"]["p0"]) > 0.01:
+                        p = p / (1 - r["m"]["p0"])
+                    o["p"] = p
+        elif f:
+            try:
+                cmp_ = bookie_compare(prematch_odds(f["fixture"]["id"]))
+            except Exception:
+                cmp_ = {}
+            if cmp_:
+                mode = "Pinnacle (vor dem Spiel)"
+                for o in odds:
+                    g = "1X2" if o["market"] == "1X2" else f"OU:{o['line']:g}" if o["market"] == "OU" and o.get("line") is not None else \
+                        "BTTS" if o["market"] == "BTTS" else "DC" if o["market"] == "DC" else None
+                    sel = {"Y": "Ja", "N": "Nein"}.get(str(o["sel"]), str(o["sel"]))
+                    row = next((x for x in (cmp_.get(g) or {}).get("rows", []) if x["sel"] == sel), None) if g else None
+                    o["p"] = row["p"] if row else None
+        rows, best = "", None
+        for o in odds:
+            q, p, pm = o["odd"], o.get("p"), o.get("p_mk")
+            val = (p * q - 1) * 100 if p else None
+            gap = (p - pm) * 100 if (p and pm) else None
+            if val is None:
+                verdict, col = "–", "var(--mut)"
+            elif mode == "Statistik" and gap is not None and gap > GAP_WARN and val > 0:
+                verdict, col = "⚠️ verdächtig", "#B07800"
+            elif val >= VALUE_MIN and TIP_QMIN <= q <= TIP_QMAX and (mode != "Statistik" or (gap is not None and GAP_MIN <= gap <= GAP_MAX)):
+                verdict, col = "✅ Tipp", "var(--good)"
+                if best is None or val > best[1]:
+                    best = (o, val)
+            elif val >= VALUE_MIN:
+                verdict, col = "👀 Value, aber Regel nicht erfüllt", "#B07800"
+            else:
+                verdict, col = "❌ kein Value", "var(--bad)"
+            rows += ('<div style="padding:8px 0;border-top:1px solid var(--line)">'
+                     f'<div style="display:flex;justify-content:space-between;gap:8px"><b>{H(_scan_label(o, home, away))}</b><b style="font-size:1.1rem">{de(q)}</b></div>'
+                     f'<div class="wr-small">Chance {de(p * 100, 0) + " %" if p else "–"} · Markt {de(pm * 100, 0) + " %" if pm else "–"}'
+                     f'{" · Abstand " + ("+" if gap >= 0 else "") + de(gap, 0) + " P." if gap is not None else ""} · '
+                     f'Value <b style="color:{col}">{(("+" if val >= 0 else "") + de(val, 1) + " %") if val is not None else "–"}</b> · '
+                     f'<b style="color:{col}">{verdict}</b></div></div>')
+        marg = next((o["marge"] for o in odds if o.get("marge") is not None and o["market"] == "1X2"), None)
+        head = (f'<b>Bewertung mit: {H(mode)}</b>' if mode else '<b>Keine eigene Chance berechenbar</b> <span class="wr-small">(Spiel ohne Live-Statistik oder nicht gefunden)</span>')
+        if marg is not None:
+            head += f' <span class="wr-small">· Marge 1X2 {de(marg, 1)} %</span>'
+        tip = (f'<div class="wr-status good" style="margin:8px 0">✅ Beste Wette: <b>{H(_scan_label(best[0], home, away))} @ {de(best[0]["odd"])}</b> · '
+               f'Value +{de(best[1], 1)} % · Einsatz {de(bank * 0.02)} €</div>' if best else
+               '<div class="wr-status bad" style="margin:8px 0">Keine Wette erfüllt deine Regeln (Quote 1,70–2,50 · Value ≥ 5 % · Abstand 4–12 Punkte).</div>')
+        st.markdown(f'<div class="wr-card">{head}{tip}{rows}</div>', unsafe_allow_html=True)
+        st.markdown('<p class="wr-small">Die KI kann sich verlesen – Quoten kurz mit dem Screenshot vergleichen. Markt = Chance aus den Quoten im Screenshot ohne Marge.</p>',
+                    unsafe_allow_html=True)
+
+
 def tips_tab(bank):
+    scan_section(bank)
     c1, c2 = st.columns(2)
     with c1:
         st.toggle(f"Nur Minute {MIN_FROM}–{MIN_TO}", value=True, key="tip_win")
