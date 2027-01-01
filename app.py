@@ -5391,7 +5391,7 @@ def bb_live_odds_block(g, m, pre, home, away, bank):
     c1, c2 = st.columns(2)
     with c1:
         line = st.number_input("Live-Punktelinie", min_value=50.0, max_value=350.0, step=0.5, format="%.1f",
-                               value=float(round(m["proj"]) + 0.5), key=f"bbl_line_{gid}")
+                               value=min(max(float(round(m["proj"]) + 0.5), 50.0), 350.0), key=f"bbl_line_{gid}")
         q_over = st.number_input("Quote Über", min_value=1.0, max_value=20.0, value=1.90, step=0.01, format="%.2f", key=f"bbl_qo_{gid}")
         q_home = st.number_input(f"Quote Sieg {home[:14]}", min_value=1.0, max_value=50.0, value=1.0, step=0.01, format="%.2f", key=f"bbl_qh_{gid}")
     with c2:
@@ -5602,6 +5602,10 @@ def bet_form(f, minute, gh, ga, quotes, bank, live=True, first_half=False):
         labels = {c: l for c, l in opts}
         code = st.selectbox("Wette", [c for c, _ in opts], format_func=lambda c: labels[c], key=f"bf_m_{fid}")
         dq = _default_q(code, quotes) or 1.80
+        try:
+            dq = min(max(float(dq), 1.01), 100.0)      # Live-Quote kann 1,00 oder über 100 sein -> in erlaubten Bereich
+        except Exception:
+            dq = 1.80
         with st.form(key=f"bf_form_{fid}_{code}"):
             c1, c2 = st.columns(2)
             with c1:
@@ -6153,7 +6157,7 @@ def bets_tab(bank):
                 with st.expander("Schlussquote selbst eintragen", expanded=False):
                     with st.form(key=f"clv_f_{b['id']}"):
                         cq = st.number_input("Quote kurz vor Anpfiff (z. B. bei Betano)", min_value=1.01, max_value=100.0,
-                                             value=float(b.get("close") or b["q"]), step=0.01, format="%.2f")
+                                             value=min(max(float(b.get("close") or b["q"]), 1.01), 100.0), step=0.01, format="%.2f")
                         if st.form_submit_button("Speichern", use_container_width=True):
                             b["close"], b["close_fair"], b["close_src"], b["close_manual"] = cq, None, "selbst eingetragen", True
                             store_save()
