@@ -3072,6 +3072,8 @@ def pre_vs_live_block(r):
         d = (p - pmk[k]) * 100
         if abs(d) <= 5:
             return f'<span style="color:var(--good)">✅ passt</span> (Markt {de(pmk[k] * 100, 0)} %)', d
+        if d > GAP_WARN:
+            return f'<span style="color:#B07800">⚠️ Statistik +{de(d, 0)} – verdächtig großer Abstand</span> (Markt {de(pmk[k] * 100, 0)} %)', d
         if d > 5:
             return f'<span style="color:var(--h)">📈 Statistik +{de(d, 0)}</span> (Markt {de(pmk[k] * 100, 0)} %)', d
         return f'<span style="color:var(--bad)">📉 Markt +{de(-d, 0)}</span> (Markt {de(pmk[k] * 100, 0)} %)', d
@@ -3686,6 +3688,7 @@ def triple_tab(bank):
 
 # ---------------- 🎯 TIPPS: alles in einem – pro Spiel genau 1 Wette ----------------
 TIP_QMIN, TIP_QMAX = 1.70, 2.50
+GAP_MIN, GAP_MAX, GAP_WARN = 4, 12, 15     # Abstand Statistik − Markt in Prozentpunkten
 
 
 def tip_candidates(f, events, qmin, qmax):
@@ -3710,6 +3713,14 @@ def tip_candidates(f, events, qmin, qmax):
     groups = set(g for g, _ in af) | set(mk)
     for g in groups:
         sels = ["1", "X", "2"] if g == "1X2" else ["1", "0", "2"] if g == "NG" else ["O", "U"]
+        mq = {k: af.get((g, k)) for k in sels}
+        if g == "NG" and lvm.get("NG_2WAY"):
+            mq = {k: mq[k] for k in ("1", "2")}
+        pmk = {}
+        if all(mq.values()):
+            s_m = sum(1 / q for q in mq.values())
+            if 0.98 < s_m < 1.35:
+                pmk = {k: (1 / q) / s_m for k, q in mq.items()}
         pin = {k: next((q for q, _, p in mk.get(g, {}).get(k, []) if p), None) for k in sels}
         fair = None
         if all(pin.values()):
@@ -3739,14 +3750,17 @@ def tip_candidates(f, events, qmin, qmax):
             p = (p_st + p_pin) / 2 if p_pin else p_st
             v_st, v = (p_st * q - 1) * 100, (p * q - 1) * 100
             v_pin = (p_pin * q - 1) * 100 if p_pin else None
-            cands.append({"lab": lab, "code": code, "q": q, "src": src, "p": p, "p_st": p_st, "p_pin": p_pin,
-                          "v": v, "v_st": v_st, "v_pin": v_pin, "ok_st": v_st >= VALUE_MIN, "ok_pin": (v_pin >= 0) if v_pin is not None else None})
+            p_mk = pmk.get(k)
+            gap = (p_st - p_mk) * 100 if p_mk is not None else None
+            cands.append({"lab": lab, "code": code, "q": q, "src": src, "p": p, "p_st": p_st, "p_pin": p_pin, "p_mk": p_mk, "gap": gap,
+                          "v": v, "v_st": v_st, "v_pin": v_pin, "ok_st": v_st >= VALUE_MIN, "ok_pin": (v_pin >= 0) if v_pin is not None else None,
+                          "ok_gap": gap is not None and GAP_MIN <= gap <= GAP_MAX})
     return r, cands
 
 
 def tip_best(cands):
     """Die EINE Wette pro Spiel: Statistik ✓, Pinnacle ✓ (wenn vorhanden), Gesamt-Value ≥ 3 %."""
-    ok = [c for c in cands if c["ok_st"]]
+    ok = [c for c in cands if c["ok_st"] and c["ok_gap"]]
     if not ok:
         return None
     ok.sort(key=lambda c: c["v"], reverse=True)
@@ -3761,6 +3775,7 @@ def tip_card(r, c, bank, idx):
     chk = lambda ok, txt: (f'<div style="padding:4px 8px;border-radius:8px;font-size:.84rem;background:{"#E8F5EC" if ok else "#F3F1EE"};'
                            f'color:{"var(--good)" if ok else "var(--mut)"}">{"✓" if ok else "–"} {txt}</div>')
     st_txt = "Statistik " + de(c["p_st"] * 100, 0) + " % · +" + de(c["v_st"], 1) + " %"
+    gap_txt = ("Abstand zum Markt +" + de(c["gap"], 0) + " Punkte (Markt " + de(c["p_mk"] * 100, 0) + " %) · Ziel 4–12") if c.get("gap") is not None else "Abstand zum Markt: –"
     q_txt = "Quote " + de(c["q"]) + " ≥ " + de(st.session_state.get("tip_q", (TIP_QMIN, TIP_QMAX))[0])
     pin_txt = (f'Pinnacle {de(c["p_pin"] * 100, 0)} % · {("+" if c["v_pin"] >= 0 else "") + de(c["v_pin"], 1)} %' if c["p_pin"] is not None
                else "Pinnacle: keine Live-Quote")
@@ -3776,7 +3791,7 @@ def tip_card(r, c, bank, idx):
             f'<div><span>Value</span><b style="color:var(--good)">+{de(c["v"], 1)} %</b><small>laut Statistik</small></div>'
             f'<div><span>Einsatz</span><b>{de(stake)} €</b><small>2 % Bankroll</small></div></div>'
             f'<div style="display:grid;gap:4px;margin-top:8px">'
-            + chk(c["ok_st"], st_txt) + chk(True, q_txt) + '</div></div>')
+            + chk(c["ok_st"], st_txt) + chk(c.get("ok_gap"), gap_txt) + chk(True, q_txt) + '</div></div>')
 
 
 def tip_save(r, c, bank):
@@ -3816,7 +3831,7 @@ def tips_body(bank):
                     unsafe_allow_html=True)
         return
     events_by_key, keys = {}, {}      # Pinnacle (The Odds API) vorerst aus
-    tips, n_stats = [], 0
+    tips, n_stats, warn = [], 0, []
     for f in cand:
         try:
             r, cs = tip_candidates(f, events_by_key.get(keys.get(f["fixture"]["id"])), qmin, qmax)
@@ -3826,9 +3841,23 @@ def tips_body(bank):
         b = tip_best(cs)
         if b:
             tips.append((r, b))
+        else:
+            sus = [c for c in cs if c["ok_st"] and c.get("gap") is not None and c["gap"] > GAP_WARN]
+            if sus:
+                warn.append((r, max(sus, key=lambda c: c["gap"])))
     tips.sort(key=lambda x: x[1]["v"], reverse=True)
     st.markdown(f'<p class="wr-small">{len(cand)} Spiele geprüft · {n_stats} mit Statistik · Stand {berlin_now().strftime("%H:%M")}</p>', unsafe_allow_html=True)
+    def warn_box():
+        if warn:
+            with st.expander(f"⚠️ Verdächtig großer Abstand ({len(warn)}) – nicht genommen"):
+                st.markdown("".join(
+                    f'<div class="wr-card" style="border:1px solid #E0A800"><b>{H(r["f"]["teams"]["home"]["name"])} {r["gh"]}:{r["ga"]} '
+                    f'{H(r["f"]["teams"]["away"]["name"])}</b> <span class="wr-small">{r["minute"]}\'</span><br>{H(c["lab"])} @ {de(c["q"])} · '
+                    f'Statistik {de(c["p_st"] * 100, 0)} % vs. Markt {de(c["p_mk"] * 100, 0)} % = <b style="color:#B07800">+{de(c["gap"], 0)} Punkte</b>'
+                    '<p class="wr-small" style="margin:4px 0 0">So viel Abstand heißt meist: Der Markt weiß etwas, das die Statistik nicht sieht '
+                    '(Verletzung, Rote Karte, Wechsel, Verzögerung).</p></div>' for r, c in warn), unsafe_allow_html=True)
     if not tips:
+        warn_box()
         st.markdown('<div class="es"><div class="i">🧘</div><div class="t">Gerade keine Wette</div>'
                     f'<div class="x">In keinem Spiel passen Statistik und eine Quote ab {de(qmin)} zusammen. Warten ist auch eine Entscheidung.</div></div>',
                     unsafe_allow_html=True)
@@ -3844,7 +3873,9 @@ def tips_body(bank):
             if st.button("📊 Spiel öffnen", key=f"tip_open_{r['fid']}", use_container_width=True):
                 st.session_state["detail_fid"] = r["fid"]
                 st.rerun()
-    st.markdown('<p class="wr-small">Pro Spiel wird nur die <b>beste</b> Wette gezeigt. Bedingungen: Quote im gewählten Bereich · Statistik sieht mind. 5 % Value. '
+    warn_box()
+    st.markdown('<p class="wr-small">Pro Spiel wird nur die <b>beste</b> Wette gezeigt. Bedingungen: Quote im gewählten Bereich · Statistik sieht mind. 5 % Value · '
+                'Statistik liegt <b>4–12 Punkte über dem Markt</b> (ab 15 Punkten verdächtig – wird nicht genommen). '
                 '✅ Stark = Value ab 10 %, 👍 Gut = Value 5–10 %. Spiele ohne Live-Statistik bekommen keinen Tipp. '
                 'Keine Garantie – max. 3 Wetten am Tag, Stopp nach 3 Verlusten. Wetten ab 18.</p>', unsafe_allow_html=True)
 
@@ -4420,6 +4451,7 @@ def ht_pre_vs_live_block(r):
             d = (p - pmk[k]) * 100
             fits.append((k, d, p, b, val))
             ptxt = (f'<span style="color:var(--good)">✅ passt</span>' if abs(d) <= 5 else
+                    f'<span style="color:#B07800">⚠️ Statistik +{de(d, 0)} – verdächtig</span>' if d > GAP_WARN else
                     f'<span style="color:var(--h)">📈 Statistik +{de(d, 0)}</span>' if d > 5 else
                     f'<span style="color:var(--bad)">📉 Markt +{de(-d, 0)}</span>') + f' (Markt {de(pmk[k] * 100, 0)} %)'
         val_txt = (("+" if val >= 0 else "") + de(val, 0) + " %") if val is not None else "–"
