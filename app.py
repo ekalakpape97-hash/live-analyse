@@ -1008,9 +1008,9 @@ def ui():
         pre_detail_page(bank)
         return
 
-    tab_live, tab_tri, tab_fit, tab_pre, tab_bets = st.tabs(["● Live", "✅ 3-Check", "✓ Passt", "Vorab", "Wetten"])
-    with tab_tri:
-        triple_tab(bank)
+    tab_tip, tab_live, tab_pre, tab_bets = st.tabs(["🎯 Tipps", "● Live", "Vorab", "Wetten"])
+    with tab_tip:
+        tips_tab(bank)
     with tab_bets:
         sub_b, sub_acc = st.tabs(["📒 Meine Wetten", "🎯 App-Genauigkeit"])
         with sub_b:
@@ -1019,8 +1019,6 @@ def ui():
             accuracy_tab()
     with tab_live:
         overview_tab(bank)
-    with tab_fit:
-        fit_tab(bank)
     with tab_pre:
         pre_overview_tab(bank)
 
@@ -3658,6 +3656,201 @@ def triple_tab(bank):
         triple_body(bank)
 
 
+# ---------------- 🎯 TIPPS: alles in einem – pro Spiel genau 1 Wette ----------------
+TIP_QMIN, TIP_QMAX = 1.70, 2.50
+
+
+def tip_candidates(f, events, qmin, qmax):
+    """Alle Wetten eines Spiels prüfen (Statistik + Pinnacle + Quote) -> Liste von Kandidaten"""
+    r = scan_one(f)
+    if not r.get("has_stats"):
+        return r, []
+    m, fid = r["m"], r["fid"]
+    home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
+    ev = oa_find_event(events, f) if events else None
+    mk = oa_markets(ev) if ev else {}
+    try:
+        od = live_odds(fid)
+        af = pick_live_all(od)
+        lvm = pick_live_main(od, r["gh"] + r["ga"])
+    except Exception:
+        af, lvm = {}, {}
+    for k in ("NG1", "NG0", "NG2"):
+        if lvm.get(k):
+            af[("NG", k[2])] = lvm[k]
+    cands = []
+    groups = set(g for g, _ in af) | set(mk)
+    for g in groups:
+        sels = ["1", "X", "2"] if g == "1X2" else ["1", "0", "2"] if g == "NG" else ["O", "U"]
+        pin = {k: next((q for q, _, p in mk.get(g, {}).get(k, []) if p), None) for k in sels}
+        fair = None
+        if all(pin.values()):
+            s_ = sum(1 / q for q in pin.values())
+            if 1.0 < s_ < 1.15:
+                fair = {k: (1 / q) / s_ for k, q in pin.items()}
+        for k in sels:
+            bet = next(((q, t) for q, t, _ in mk.get(g, {}).get(k, []) if "betano" in norm(t)), None)
+            q, src = (bet[0], "Betano") if bet else ((af.get((g, k)), "Live-Quote") if af.get((g, k)) else (None, None))
+            if not q or not (qmin <= q <= qmax):
+                continue
+            if g == "1X2":
+                p_st = p_model(m, "Match Winner", {"1": "home", "X": "draw", "2": "away"}[k], None)
+                lab, code = {"1": f"Sieg {home}", "X": "Unentschieden", "2": f"Sieg {away}"}[k], f"1X2:{k}"
+            elif g == "NG":
+                p_st = p_model(m, "Next Goal", {"1": "Home", "0": "No Goal", "2": "Away"}[k], None)
+                if lvm.get("NG_2WAY") and k != "0" and p_st is not None and (1 - m["p0"]) > 0.01:
+                    p_st = p_st / (1 - m["p0"])
+                lab, code = {"1": f"Nächstes Tor {home}", "0": "Kein Tor mehr", "2": f"Nächstes Tor {away}"}[k], f"NG:{k}"
+            else:
+                ln = g[3:]
+                p_st = p_model(m, "Over/Under", "Over" if k == "O" else "Under", ln)
+                lab, code = ("Über " if k == "O" else "Unter ") + de(float(ln), 1) + " Tore", f"OU:{k}:{float(ln):g}"
+            if p_st is None or not (0.02 < p_st < 0.98):
+                continue
+            p_pin = fair.get(k) if fair else None
+            p = (p_st + p_pin) / 2 if p_pin else p_st
+            v_st, v = (p_st * q - 1) * 100, (p * q - 1) * 100
+            v_pin = (p_pin * q - 1) * 100 if p_pin else None
+            cands.append({"lab": lab, "code": code, "q": q, "src": src, "p": p, "p_st": p_st, "p_pin": p_pin,
+                          "v": v, "v_st": v_st, "v_pin": v_pin, "ok_st": v_st >= VALUE_MIN, "ok_pin": (v_pin >= 0) if v_pin is not None else None})
+    return r, cands
+
+
+def tip_best(cands):
+    """Die EINE Wette pro Spiel: Statistik ✓, Pinnacle ✓ (wenn vorhanden), Gesamt-Value ≥ 3 %."""
+    ok = [c for c in cands if c["ok_st"] and c["ok_pin"] is not False and c["v"] >= 3]
+    if not ok:
+        return None
+    ok.sort(key=lambda c: (c["ok_pin"] is True, c["v"]), reverse=True)
+    return ok[0]
+
+
+def tip_card(r, c, bank, idx):
+    f = r["f"]
+    home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
+    strong = c["ok_pin"] is True
+    stake = round(bank * 0.02, 2)
+    chk = lambda ok, txt: (f'<div style="padding:4px 8px;border-radius:8px;font-size:.84rem;background:{"#E8F5EC" if ok else "#F3F1EE"};'
+                           f'color:{"var(--good)" if ok else "var(--mut)"}">{"✓" if ok else "–"} {txt}</div>')
+    st_txt = "Statistik " + de(c["p_st"] * 100, 0) + " % · +" + de(c["v_st"], 1) + " %"
+    q_txt = "Quote " + de(c["q"]) + " ≥ " + de(st.session_state.get("tip_q", (TIP_QMIN, TIP_QMAX))[0])
+    pin_txt = (f'Pinnacle {de(c["p_pin"] * 100, 0)} % · {("+" if c["v_pin"] >= 0 else "") + de(c["v_pin"], 1)} %' if c["p_pin"] is not None
+               else "Pinnacle: keine Live-Quote")
+    return (f'<div class="wr-card oc" style="border:2px solid {"var(--good)" if strong else "#E0A800"};margin-bottom:6px">'
+            f'<div class="oc-top"><span class="oc-min">{r["minute"]}\'</span><span class="oc-lg">{H(f["league"].get("name", ""))}</span>'
+            f'<span class="oc-tag {"go" if strong else ""}" style="{"" if strong else "background:#FFF3D1;color:#8A5A00"}">{"✅ Stark" if strong else "👍 Gut"}</span></div>'
+            f'<div class="oc-score"><span class="h">{H(home)}</span><b>{r["gh"]}:{r["ga"]}</b><span class="a">{H(away)}</span></div>'
+            f'<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;background:#F5F3F0;border-radius:12px;padding:10px 12px">'
+            f'<div><div class="wr-small" style="text-transform:uppercase;letter-spacing:.05em;font-weight:600">Die Wette</div>'
+            f'<b style="font-size:1.15rem">{H(c["lab"])}</b></div>'
+            f'<div style="text-align:right"><b style="font-size:1.6rem;font-family:var(--d)">{de(c["q"])}</b><div class="wr-small">{H(c["src"])}</div></div></div>'
+            f'<div class="oc-tiles" style="margin-top:8px"><div><span>Chance</span><b>{de(c["p"] * 100, 0)} %</b><small>fair {de(1 / c["p"])}</small></div>'
+            f'<div><span>Value</span><b style="color:var(--good)">+{de(c["v"], 1)} %</b><small>Gesamt</small></div>'
+            f'<div><span>Einsatz</span><b>{de(stake)} €</b><small>2 % Bankroll</small></div></div>'
+            f'<div style="display:grid;gap:4px;margin-top:8px">'
+            + chk(c["ok_st"], st_txt) + chk(c["ok_pin"] is True, pin_txt) + chk(True, q_txt) + '</div></div>')
+
+
+def tip_save(r, c, bank):
+    f = r["f"]
+    fid = r["fid"]
+    data = store_get()
+    if any(b["fid"] == fid and b["code"] == c["code"] for b in data["bets"]):
+        return "schon gespeichert"
+    data["bets"].append({
+        "id": f"{fid}-{__import__('uuid').uuid4().hex[:8]}", "fid": fid, "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "home": f["teams"]["home"]["name"], "away": f["teams"]["away"]["name"], "hid": f["teams"]["home"]["id"],
+        "league": f["league"].get("name", ""), "kickoff": f["fixture"].get("date", ""), "code": c["code"], "label": c["lab"],
+        "q": round(c["q"], 2), "stake": round(bank * 0.02, 2), "book": c["src"], "live": True, "minute": r["minute"],
+        "score_at": [r["gh"], r["ga"]], "status": "offen", "result": None})
+    if fid not in data["follow"]:
+        data["follow"].append(fid)
+    return "gespeichert" if store_save() else "gespeichert (nur bis App-Neustart)"
+
+
+def tips_body(bank):
+    import time as _t
+    try:
+        fx = live_fixtures()
+    except Exception as e:
+        st.error(f"Live-Spiele konnten nicht geladen werden: {e}")
+        return
+    qmin, qmax = st.session_state.get("tip_q", (TIP_QMIN, TIP_QMAX))
+    only_win = st.session_state.get("tip_win", True)
+    alle = st.session_state.get("tip_alle", True)
+    cand = [f for f in fx if f["fixture"]["status"].get("short") in ("1H", "2H")
+            and (alle or f["league"].get("id") in TOP_LIGEN)
+            and (not only_win or MIN_FROM <= int(f["fixture"]["status"].get("elapsed") or 0) <= MIN_TO)]
+    cand = sorted(cand, key=lambda f: f["league"].get("id") not in TOP_LIGEN)[:OV_MAX_STATS]
+    if not cand:
+        st.markdown(f'<div class="es"><div class="i">⚽</div><div class="t">Gerade kein Spiel im Wettfenster</div>'
+                    f'<div class="x">{len(fx)} Spiele live. Tipps gibt es in Minute {MIN_FROM}–{MIN_TO} – oder Schalter „Nur Minute {MIN_FROM}–{MIN_TO}“ aus.</div></div>',
+                    unsafe_allow_html=True)
+        return
+    events_by_key, keys, left = {}, {}, None
+    if ODDS_KEY and st.session_state.get("tip_pin", True):
+        for f in cand:
+            try:
+                keys[f["fixture"]["id"]] = oa_sport_for(f)
+            except Exception:
+                keys[f["fixture"]["id"]] = None
+        for sk in {k for k in keys.values() if k}:
+            try:
+                events_by_key[sk], left, _ = oa_odds(sk, int(_t.time() // 300))
+            except Exception:
+                pass
+    tips, n_stats = [], 0
+    for f in cand:
+        try:
+            r, cs = tip_candidates(f, events_by_key.get(keys.get(f["fixture"]["id"])), qmin, qmax)
+        except Exception:
+            continue
+        n_stats += bool(r.get("has_stats"))
+        b = tip_best(cs)
+        if b:
+            tips.append((r, b))
+    tips.sort(key=lambda x: (x[1]["ok_pin"] is True, x[1]["v"]), reverse=True)
+    st.markdown(f'<p class="wr-small">{len(cand)} Spiele geprüft · {n_stats} mit Statistik · {len(events_by_key)} Ligen mit Pinnacle'
+                + (f' · Odds-API-Credits übrig: {H(left)}' if left else "") + f' · Stand {berlin_now().strftime("%H:%M")}</p>', unsafe_allow_html=True)
+    if not tips:
+        st.markdown('<div class="es"><div class="i">🧘</div><div class="t">Gerade keine Wette</div>'
+                    f'<div class="x">In keinem Spiel passen Statistik, Pinnacle und eine Quote ab {de(qmin)} zusammen. Warten ist auch eine Entscheidung.</div></div>',
+                    unsafe_allow_html=True)
+        return
+    st.markdown(f'<div class="wr-h2" style="margin-top:4px">🎯 {len(tips)} Tipp{"s" if len(tips) != 1 else ""} – je Spiel 1 Wette</div>', unsafe_allow_html=True)
+    for i, (r, c) in enumerate(tips):
+        st.markdown(tip_card(r, c, bank, i), unsafe_allow_html=True)
+        b1, b2 = st.columns(2)
+        with b1:
+            if st.button("💾 Speichern", key=f"tip_save_{r['fid']}_{c['code']}", use_container_width=True):
+                st.toast(f"{c['lab']} @ {de(c['q'])}: {tip_save(r, c, bank)}")
+        with b2:
+            if st.button("📊 Spiel öffnen", key=f"tip_open_{r['fid']}", use_container_width=True):
+                st.session_state["detail_fid"] = r["fid"]
+                st.rerun()
+    st.markdown('<p class="wr-small">Pro Spiel wird nur die <b>beste</b> Wette gezeigt. Bedingungen: Quote im gewählten Bereich · Statistik sieht mind. 5 % Value · '
+                'Pinnacle nicht dagegen · Gesamt-Value (Mittel aus Statistik und Pinnacle) mind. 3 %. ✅ Stark = Pinnacle bestätigt, 👍 Gut = ohne Live-Pinnacle. '
+                'Keine Garantie – max. 3 Wetten am Tag, Stopp nach 3 Verlusten. Wetten ab 18.</p>', unsafe_allow_html=True)
+
+
+def tips_tab(bank):
+    c1, c2 = st.columns(2)
+    with c1:
+        st.toggle(f"Nur Minute {MIN_FROM}–{MIN_TO}", value=True, key="tip_win")
+    with c2:
+        auto = st.toggle("Auto alle 2 Min.", value=True, key="tip_auto")
+    with st.expander("⚙️ Einstellungen", expanded=False):
+        st.slider("Quote von – bis", 1.30, 4.00, (TIP_QMIN, TIP_QMAX), 0.05, key="tip_q")
+        st.toggle("Alle Ligen", value=True, key="tip_alle")
+        st.toggle("Pinnacle live einbeziehen (The Odds API, ca. 2 Credits pro Liga alle 5 Min.)", value=bool(ODDS_KEY), key="tip_pin",
+                  disabled=not ODDS_KEY)
+    frag = getattr(st, "fragment", None)
+    if auto and frag:
+        frag(run_every=120)(tips_body)(bank)
+    else:
+        tips_body(bank)
+
+
 def tennis_match(ev):
     """Faire Chance (Pinnacle, sonst Median), beste Quote, Betano-Quote je Spieler."""
     import statistics
@@ -4637,7 +4830,7 @@ def threat_chart(r, with_l5=False):
     grid = "".join(f'<line x1="{L}" y1="{Y(p):.1f}" x2="{W - 4}" y2="{Y(p):.1f}" stroke="#ffffff14" stroke-width="0.6"/>'
                    f'<text x="{L - 4}" y="{Y(p) + 3:.1f}" font-size="7.5" fill="#8a8a8a" text-anchor="end">{int(p * 100)}%</text>'
                    for p in (0, .25, .5, .75, 1))
-    grid += "".join(f'<text x="{X(mn):.1f}" y="{Hh - 5}" font-size="7.5" fill="#8a8a8a" text-anchor="{'end' if mn == 90 else 'middle'}">{mn}\'</text>'
+    grid += "".join(f'<text x="{X(mn):.1f}" y="{Hh - 5}" font-size="7.5" fill="#8a8a8a" text-anchor="{"end" if mn == 90 else "middle"}">{mn}\'</text>'
                     for mn in (0, 15, 30, 45, 60, 75, 90))
     grid += f'<line x1="{X(45):.1f}" y1="{T}" x2="{X(45):.1f}" y2="{Hh - B}" stroke="#ffffff22" stroke-dasharray="2 3"/>'
     def path(idx, col):
