@@ -1041,7 +1041,7 @@ def ui():
     with tab_tip:
         tips_tab(bank)
     with tab_bets:
-        sub_b, sub_test, sub_acc = st.tabs(["📒 Wetten", "🧪 Testlauf", "🎯 Genauigkeit"])
+        sub_b, sub_test, sub_acc = st.tabs(["📒 Wetten", "🤖 Test-Bot", "🎯 Genauigkeit"])
         with sub_b:
             bets_tab(bank)
         with sub_test:
@@ -6505,24 +6505,62 @@ def test_save(force=False):
     return False
 
 
+def bot_balance(d):
+    """Kontostand des Test-Bots: Start + Gewinne/Verluste − offene Einsätze."""
+    bal = float(d.get("start", 10.0))
+    for b in d["bets"]:
+        stake = b.get("stake") or 0
+        if b["status"] == "gewonnen":
+            bal += stake * (b["q"] - 1)
+        elif b["status"] in ("verloren", "offen"):
+            bal -= stake
+    return bal
+
+
+def bot_today(d):
+    today = berlin_now().strftime("%Y-%m-%d")
+    def loc(b):
+        try:
+            return datetime.fromisoformat(b["t"]).astimezone(berlin_now().tzinfo).strftime("%Y-%m-%d")
+        except Exception:
+            return ""
+    tb = [b for b in d["bets"] if loc(b) == today]
+    streak = 0
+    for b in sorted(tb, key=lambda x: x["t"]):
+        if b["status"] == "verloren":
+            streak += 1
+        elif b["status"] == "gewonnen":
+            streak = 0
+    return tb, streak
+
+
 def test_log(tips):
     """Jeder angezeigte Tipp wird einmal pro Spiel als Papier-Wette gespeichert (bis das Ziel erreicht ist)."""
     d = test_get()
     if not d.get("active", True):
         return
     have = {b["fid"] for b in d["bets"]}
+    tb, streak = bot_today(d)
     for r, c in tips:
         if len(d["bets"]) >= d.get("target", 40):
             break
         if r["fid"] in have:
             continue
+        if len(tb) >= int(d.get("max_day", 3)) or streak >= 3:      # Regeln: max. 3 Wetten/Tag, Stopp nach 3 Verlusten
+            break
+        bal = bot_balance(d)
+        stake = round(max(0.10, bal * float(d.get("pct", 2.0)) / 100), 2)
+        if bal < stake or bal <= 0.5:
+            break
         f = r["f"]
         d["bets"].append({"fid": r["fid"], "t": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                           "home": f["teams"]["home"]["name"], "away": f["teams"]["away"]["name"], "hid": f["teams"]["home"]["id"],
                           "league": f["league"].get("name", ""), "code": c["code"], "label": c["lab"], "q": round(c["q"], 2),
                           "p": round(c["p_st"], 4), "v": round(c["v"], 2), "gap": round(c["gap"], 1) if c.get("gap") is not None else None,
-                          "minute": r["minute"], "score_at": [r["gh"], r["ga"]], "ng2": bool(c.get("ng2")), "live": True, "status": "offen", "result": None})
+                          "minute": r["minute"], "score_at": [r["gh"], r["ga"]], "ng2": bool(c.get("ng2")), "live": True, "status": "offen", "result": None,
+                          "stake": stake, "mkt": bool(c.get("mkt"))})
         have.add(r["fid"])
+        tb.append(d["bets"][-1])
         _test_store()["dirty"] += 1
     test_save()
 
@@ -6575,29 +6613,60 @@ def test_tab():
     if not (GH_TOKEN and DATA_REPO):
         st.markdown('<div class="wr-status warn">Ohne <b>GITHUB_TOKEN</b> + <b>DATA_REPO</b> geht der Testlauf beim App-Neustart verloren '
                     '(Streamlit schläft nach einiger Zeit ohne Nutzung ein).</div>', unsafe_allow_html=True)
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        d["target"] = int(st.number_input("Spiele", 10, 200, int(d.get("target", 40)), 10, key="tl_target"))
-    with c2:
-        d["start"] = float(st.number_input("Start €", 1.0, 10000.0, float(d.get("start", 10.0)), 5.0, key="tl_start"))
-    with c3:
-        d["active"] = st.toggle("Aktiv", value=bool(d.get("active", True)), key="tl_active")
+    with st.expander("⚙️ Bot-Einstellungen", expanded=not d["bets"]):
+        c1, c2 = st.columns(2)
+        with c1:
+            d["start"] = float(st.number_input("Startgeld €", 1.0, 10000.0, float(d.get("start", 10.0)), 5.0, key="tl_start"))
+            d["pct"] = float(st.number_input("Einsatz % vom Konto", 1.0, 20.0, float(d.get("pct", 2.0)), 1.0, key="tl_pct"))
+        with c2:
+            d["target"] = int(st.number_input("Ziel: Wetten", 10, 300, int(d.get("target", 40)), 10, key="tl_target"))
+            d["max_day"] = int(st.number_input("Max. Wetten pro Tag", 1, 20, int(d.get("max_day", 3)), 1, key="tl_maxday"))
+        d["active"] = st.toggle("🤖 Bot aktiv", value=bool(d.get("active", True)), key="tl_active")
     if st.button("🔄 Ergebnisse abgleichen", key="tl_settle", use_container_width=True):
         fixture_by_id.clear()
     with st.spinner("Gleiche beendete Spiele ab …"):
         test_settle()
+    bal = bot_balance(d)
+    open_st = sum(b.get("stake") or 0 for b in d["bets"] if b["status"] == "offen")
+    tb, streak = bot_today(d)
+    start_ = float(d.get("start", 10.0))
+    total = bal + open_st
+    diff = total - start_
+    state = ("⏸️ pausiert" if not d.get("active", True) else "🛑 Stopp für heute (3 Verluste)" if streak >= 3 else
+             "✅ Tageslimit erreicht" if len(tb) >= d.get("max_day", 3) else "🟢 sucht Tipps")
+    # Verlauf
+    pts, run = [start_], start_
+    for b in [x for x in d["bets"] if x["status"] in ("gewonnen", "verloren", "zurück")]:
+        st_ = b.get("stake") or 0
+        run += st_ * (b["q"] - 1) if b["status"] == "gewonnen" else -st_ if b["status"] == "verloren" else 0
+        pts.append(run)
+    spark = ""
+    if len(pts) > 1:
+        lo, hi = min(pts + [start_]), max(pts + [start_])
+        rng = (hi - lo) or 1
+        W, Hh = 300, 60
+        xy = " ".join(f"{i / (len(pts) - 1) * W:.1f},{Hh - (v - lo) / rng * Hh:.1f}" for i, v in enumerate(pts))
+        y0 = Hh - (start_ - lo) / rng * Hh
+        spark = (f'<svg viewBox="0 0 {W} {Hh}" width="100%" height="60" style="margin-top:8px"><line x1="0" y1="{y0:.1f}" x2="{W}" y2="{y0:.1f}" '
+                 f'stroke="#ffffff55" stroke-dasharray="3 3"/><polyline points="{xy}" fill="none" stroke="{"#4ADE80" if run >= start_ else "#F87171"}" stroke-width="2.5"/></svg>')
+    st.markdown(f'<div class="ap-head" style="display:block"><div style="display:flex;justify-content:space-between;align-items:baseline">'
+                f'<div><div class="s" style="margin:0">🤖 Test-Bot · Kontostand</div><div class="t" style="font-size:2.2rem">{de(total)} €</div></div>'
+                f'<div class="r"><b style="color:{"#4ADE80" if diff >= 0 else "#F87171"}">{("+" if diff >= 0 else "") + de(diff)} €</b>Start {de(start_)} €</div></div>'
+                f'<div class="s">{state} · heute {len(tb)}/{d.get("max_day", 3)} Wetten · offen {de(open_st)} € · Einsatz {de(d.get("pct", 2.0), 0)} % vom Konto</div>{spark}</div>',
+                unsafe_allow_html=True)
     bets = d["bets"]
     done = [b for b in bets if b["status"] in ("gewonnen", "verloren", "zurück")]
     won = sum(1 for b in done if b["status"] == "gewonnen")
     lost = sum(1 for b in done if b["status"] == "verloren")
     rate = won / (won + lost) * 100 if won + lost else 0
     prog = len(bets) / max(1, d["target"])
-    st.markdown(f'<div class="wr-card"><b>🧪 Testlauf: {len(bets)} / {d["target"]} Spiele</b>'
+    st.markdown(f'<div class="wr-card"><b>🤖 Fortschritt: {len(bets)} / {d["target"]} Wetten</b>'
                 f'<div class="wr-bar" style="margin:8px 0"><i style="width:{min(prog, 1) * 100:.0f}%;background:var(--acc)"></i></div>'
                 f'<div class="wr-chips" style="grid-template-columns:repeat(2,1fr)"><div><span>Aufgegangen</span><b style="color:var(--good)">{won}</b></div>'
                 f'<div><span>Verloren</span><b style="color:var(--bad)">{lost}</b></div><div><span>Trefferquote</span><b>{de(rate, 0)} %</b></div>'
                 f'<div><span>Noch offen</span><b>{len(bets) - len(done)}</b></div></div>'
-                '<p class="wr-small" style="margin:6px 0 0">Jeder Tipp aus „🎯 Tipps“ wird automatisch als Papier-Wette gespeichert – 1 pro Spiel, ohne echtes Geld. '
+                '<p class="wr-small" style="margin:6px 0 0">Der Bot setzt jeden Tipp aus „🎯 Tipps“ automatisch – mit Spielgeld, nicht bei einem echten Buchmacher. '
+                'Regeln: 1 Wette pro Spiel · Einsatz % vom aktuellen Konto · max. Wetten pro Tag · Stopp nach 3 Verlusten am Tag. '
                 'Läuft nur, solange die App offen ist (am besten „Auto alle 2 Min.“ an). Nach Abpfiff wird ausgewertet.</p></div>', unsafe_allow_html=True)
     if not done:
         return
@@ -6610,7 +6679,7 @@ def test_tab():
                    f'<b>{H(n_)}</b><span>{de(start)} € → <b style="color:{"var(--good)" if fb >= start else "var(--bad)"}">{de(fb)} €</b></span>'
                    f'<span class="wr-small">max. Minus {de(dd, 0)} %</span></div>' for n_, fb, dd, _ in res)
     roi = sum((b["q"] - 1) if b["status"] == "gewonnen" else -1 if b["status"] == "verloren" else 0 for b in done) / max(1, won + lost) * 100
-    st.markdown(f'<div class="wr-card"><b>💶 Was aus {de(start)} € geworden wäre</b> <span class="wr-small">· Ø Quote {de(avg_q)} · nötig zum Plus: {de(need, 0)} % Treffer · '
+    st.markdown(f'<div class="wr-card"><b>💶 Andere Einsatz-Strategien mit denselben Wetten</b> <span class="wr-small">· Ø Quote {de(avg_q)} · nötig zum Plus: {de(need, 0)} % Treffer · '
                 f'Rendite pro Wette {("+" if roi >= 0 else "") + de(roi, 1)} %</span>{rows}</div>', unsafe_allow_html=True)
     # Aufschlüsselung für die Strategie
     def brk(keyf, title):
@@ -6645,12 +6714,12 @@ def test_tab():
         cls = "warn"
     st.markdown(f'<div class="wr-status {cls}">{txt}</div>', unsafe_allow_html=True)
     lst = "".join(f'<div style="padding:6px 0;border-top:1px solid var(--line)"><b>{H(b["home"])} – {H(b["away"])}</b> <span class="wr-small">{b["minute"]}\' · '
-                  f'{b["score_at"][0]}:{b["score_at"][1]}</span><br>{H(b["label"])} @ {de(b["q"])} · '
+                  f'{b["score_at"][0]}:{b["score_at"][1]}</span><br>{H(b["label"])} @ {de(b["q"])} · Einsatz {de(b.get("stake") or 0)} € · '
                   f'<b style="color:{"var(--good)" if b["status"] == "gewonnen" else "var(--bad)" if b["status"] == "verloren" else "var(--mut)"}">{H(b["status"])}</b>'
                   f' <span class="wr-small">{H(b.get("result") or b.get("now") or "")}</span></div>' for b in reversed(bets))
-    with st.expander(f"Alle {len(bets)} Test-Wetten"):
+    with st.expander(f"Alle {len(bets)} Bot-Wetten"):
         st.markdown(f'<div class="wr-card">{lst}</div>', unsafe_allow_html=True)
-    if st.button("🗑️ Testlauf neu starten", key="tl_reset"):
+    if st.button("🗑️ Bot zurücksetzen (neu mit Startgeld)", key="tl_reset"):
         d["bets"] = []
         ts["dirty"] += 1
         test_save(force=True)
