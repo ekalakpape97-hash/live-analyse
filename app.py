@@ -6551,8 +6551,8 @@ def test_log(tips):
         if len(tb) >= int(d.get("max_day", 3)) or streak >= 3:      # Regeln: max. 3 Wetten/Tag, Stopp nach 3 Verlusten
             break
         bal = bot_balance(d)
-        stake = round(max(0.10, bal * float(d.get("pct", 2.0)) / 100), 2)
-        if bal < stake or bal <= 0.5:
+        stake = round(max(float(d.get("min_stake", 1.0)), bal * float(d.get("pct", 2.0)) / 100), 2)   # Buchmacher-Mindesteinsatz
+        if bal < stake:
             break
         f = r["f"]
         d["bets"].append({"fid": r["fid"], "t": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -6659,6 +6659,7 @@ def test_tab():
         with c2:
             d["target"] = int(st.number_input("Ziel: Wetten", 10, 300, int(d.get("target", 40)), 10, key="tl_target"))
             d["max_day"] = int(st.number_input("Max. Wetten pro Tag", 1, 20, int(d.get("max_day", 3)), 1, key="tl_maxday"))
+        d["min_stake"] = float(st.number_input("Mindesteinsatz € (wie beim Buchmacher)", 0.1, 100.0, float(d.get("min_stake", 1.0)), 0.5, key="tl_min"))
         d["active"] = st.toggle("🤖 Bot aktiv", value=bool(d.get("active", True)), key="tl_active")
     if st.button("🔄 Ergebnisse abgleichen", key="tl_settle", use_container_width=True):
         fixture_by_id.clear()
@@ -6670,7 +6671,7 @@ def test_tab():
     start_ = float(d.get("start", 10.0))
     total = bal + open_st
     diff = total - start_
-    state = ("⏸️ pausiert" if not d.get("active", True) else "🛑 Stopp für heute (3 Verluste)" if streak >= 3 else
+    state = ("⏸️ pausiert" if not d.get("active", True) else "💸 Konto leer" if bal < float(d.get("min_stake", 1.0)) else "🛑 Stopp für heute (3 Verluste)" if streak >= 3 else
              "✅ Tageslimit erreicht" if len(tb) >= d.get("max_day", 3) else "🟢 sucht Tipps")
     # Verlauf
     pts, run = [start_], start_
@@ -6690,7 +6691,7 @@ def test_tab():
     st.markdown(f'<div class="ap-head" style="display:block"><div style="display:flex;justify-content:space-between;align-items:baseline">'
                 f'<div><div class="s" style="margin:0">🤖 Test-Bot · Kontostand</div><div class="t" style="font-size:2.2rem">{de(total)} €</div></div>'
                 f'<div class="r"><b style="color:{"#4ADE80" if diff >= 0 else "#F87171"}">{("+" if diff >= 0 else "") + de(diff)} €</b>Start {de(start_)} €</div></div>'
-                f'<div class="s">{state} · heute {len(tb)}/{d.get("max_day", 3)} Wetten · offen {de(open_st)} € · Einsatz {de(d.get("pct", 2.0), 0)} % vom Konto</div>{spark}</div>',
+                f'<div class="s">{state} · heute {len(tb)}/{d.get("max_day", 3)} Wetten · offen {de(open_st)} € · Einsatz {de(d.get("pct", 2.0), 0)} % vom Konto, mind. {de(d.get("min_stake", 1.0))} €</div>{spark}</div>',
                 unsafe_allow_html=True)
     bets = d["bets"]
     done = [b for b in bets if b["status"] in ("gewonnen", "verloren", "zurück")]
@@ -6704,7 +6705,7 @@ def test_tab():
                 f'<div><span>Verloren</span><b style="color:var(--bad)">{lost}</b></div><div><span>Trefferquote</span><b>{de(rate, 0)} %</b></div>'
                 f'<div><span>Noch offen</span><b>{len(bets) - len(done)}</b></div></div>'
                 '<p class="wr-small" style="margin:6px 0 0">Der Bot setzt jeden Tipp aus „🎯 Tipps“ automatisch – mit Spielgeld, nicht bei einem echten Buchmacher. '
-                'Regeln: 1 Wette pro Spiel · Einsatz % vom aktuellen Konto · max. Wetten pro Tag · Stopp nach 3 Verlusten am Tag. '
+                'Regeln: 1 Wette pro Spiel · Einsatz % vom aktuellen Konto, mindestens 1 € · max. Wetten pro Tag · Stopp nach 3 Verlusten am Tag. '
                 'Läuft nur, solange die App offen ist (am besten „Auto alle 2 Min.“ an). Nach Abpfiff wird ausgewertet.</p></div>', unsafe_allow_html=True)
     table_html = bot_table(bets)
     if not done:
