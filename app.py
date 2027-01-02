@@ -780,6 +780,7 @@ div[data-testid="stForm"] .stButton>button,div[data-testid="stFormSubmitButton"]
 .wr-status.bad{background:var(--badbg);color:var(--bad)}
 .wr-status.warn{background:#FBF1DC;color:#8A5A00;font-weight:500}
 .wr-status.good{background:#E8F5EC;color:var(--good)}
+.wr-card table td,.wr-card table th{padding:7px 6px;border-top:1px solid var(--line);vertical-align:top}
 .wr-stat{display:grid;grid-template-columns:3em minmax(0,1fr) 3em;gap:8px;align-items:center;margin:8px 0;font-variant-numeric:tabular-nums}
 .wr-stat .n{font-weight:700}.wr-stat .n:last-child{text-align:right}
 .wr-stat .bar{display:grid;grid-template-columns:1fr 1fr;gap:3px}.wr-stat .bar small{grid-column:1/-1;text-align:center;color:var(--mut);font-size:.8rem}
@@ -6608,6 +6609,42 @@ def _sim(bets, start, mode, val):
     return bank, dd, curve
 
 
+def bot_table(bets):
+    """Tabelle aller Bot-Wetten: worauf, Quote, Einsatz, Ergebnis, Gewinn/Verlust."""
+    if not bets:
+        return '<div class="wr-card"><b>📋 Bot-Wetten</b><p class="wr-small" style="margin:4px 0 0">Noch keine Wette – der Bot wartet auf den ersten Tipp.</p></div>'
+    tz = berlin_now().tzinfo
+    rows = ""
+    for b in reversed(bets):
+        try:
+            t = datetime.fromisoformat(b["t"]).astimezone(tz).strftime("%d.%m. %H:%M")
+        except Exception:
+            t = ""
+        stake = b.get("stake") or 0
+        stt = b["status"]
+        if stt == "gewonnen":
+            pl, ic, col = stake * (b["q"] - 1), "✅", "var(--good)"
+        elif stt == "verloren":
+            pl, ic, col = -stake, "❌", "var(--bad)"
+        elif stt == "zurück":
+            pl, ic, col = 0.0, "↩️", "var(--mut)"
+        else:
+            pl, ic, col = None, "⏳", "var(--mut)"
+        rows += (f'<tr><td><b>{H(b["label"])}</b>{" 📌" if b.get("mkt") else ""}<br>'
+                 f'<span class="wr-small">{H(b["home"])} – {H(b["away"])} · {b["minute"]}\' · {b["score_at"][0]}:{b["score_at"][1]} · {t}</span></td>'
+                 f'<td style="text-align:right;white-space:nowrap"><b>{de(b["q"])}</b></td>'
+                 f'<td style="text-align:right;white-space:nowrap">{de(stake)} €</td>'
+                 f'<td style="text-align:right;white-space:nowrap;color:{col};font-weight:700" title="{H(b.get("result") or b.get("now") or "")}">'
+                 f'{ic} {"" if pl is None else ("+" if pl > 0 else "") + de(pl) + " €"}</td></tr>')
+    return ('<div class="wr-card"><b>📋 Bot-Wetten</b>'
+            '<div style="margin-top:6px"><table style="width:100%;border-collapse:collapse;font-size:.86rem">'
+            '<thead><tr style="text-align:left;color:var(--mut);font-size:.7rem;text-transform:uppercase;letter-spacing:.04em">'
+            '<th>Wette / Spiel</th><th style="text-align:right">Quote</th><th style="text-align:right">Einsatz</th>'
+            '<th style="text-align:right">Ergebnis</th></tr></thead>'
+            f'<tbody>{rows}</tbody></table></div>'
+            '<p class="wr-small" style="margin:6px 0 0">✅ gewonnen · ❌ verloren · ↩️ Einsatz zurück · ⏳ läuft noch · 📌 = Markt-Tipp (ohne Statistik)</p></div>')
+
+
 def test_tab():
     d = test_get()
     ts = _test_store()
@@ -6669,7 +6706,9 @@ def test_tab():
                 '<p class="wr-small" style="margin:6px 0 0">Der Bot setzt jeden Tipp aus „🎯 Tipps“ automatisch – mit Spielgeld, nicht bei einem echten Buchmacher. '
                 'Regeln: 1 Wette pro Spiel · Einsatz % vom aktuellen Konto · max. Wetten pro Tag · Stopp nach 3 Verlusten am Tag. '
                 'Läuft nur, solange die App offen ist (am besten „Auto alle 2 Min.“ an). Nach Abpfiff wird ausgewertet.</p></div>', unsafe_allow_html=True)
+    table_html = bot_table(bets)
     if not done:
+        st.markdown(table_html, unsafe_allow_html=True)
         return
     avg_q = sum(b["q"] for b in done if b["status"] != "zurück") / max(1, won + lost)
     need = 100 / avg_q if avg_q else 0
@@ -6714,12 +6753,7 @@ def test_tab():
         txt = f'⏳ Noch zu wenig Daten ({won + lost} ausgewertet). Aussagekräftig ab ca. 30–40 Wetten – danach entsteht hier ein Strategie-Vorschlag.'
         cls = "warn"
     st.markdown(f'<div class="wr-status {cls}">{txt}</div>', unsafe_allow_html=True)
-    lst = "".join(f'<div style="padding:6px 0;border-top:1px solid var(--line)"><b>{H(b["home"])} – {H(b["away"])}</b> <span class="wr-small">{b["minute"]}\' · '
-                  f'{b["score_at"][0]}:{b["score_at"][1]}</span><br>{H(b["label"])} @ {de(b["q"])} · Einsatz {de(b.get("stake") or 0)} € · '
-                  f'<b style="color:{"var(--good)" if b["status"] == "gewonnen" else "var(--bad)" if b["status"] == "verloren" else "var(--mut)"}">{H(b["status"])}</b>'
-                  f' <span class="wr-small">{H(b.get("result") or b.get("now") or "")}</span></div>' for b in reversed(bets))
-    with st.expander(f"Alle {len(bets)} Bot-Wetten"):
-        st.markdown(f'<div class="wr-card">{lst}</div>', unsafe_allow_html=True)
+    st.markdown(table_html, unsafe_allow_html=True)
     if st.button("🗑️ Bot zurücksetzen (neu mit Startgeld)", key="tl_reset"):
         d["bets"] = []
         ts["dirty"] += 1
