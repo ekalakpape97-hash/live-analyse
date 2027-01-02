@@ -8,7 +8,7 @@ Holt sich selbst:
   - optional Pinnacle-Vergleich                       (The Odds API, gratis 500 Credits/Monat)
 
 Rechnet: Marge, faire Chance (Markt), Chance laut Statistik-Modell, Value, Ampel nach deinen Regeln:
-  Quote 1,40–1,75 · Marge ≤ 7 % (über 9 % rot) · Minute 55–80 (ab 85 rot) · Value ≥ 5 % · Einsatz 2 % / 1 %
+  Quote 1,70–2,50 · Marge ≤ 7 % (über 9 % rot) · Minute 55–80 (ab 85 rot) · Value ≥ 5 % · Einsatz 2 % / 1 %
 
 Start lokal:   pip install -r requirements.txt   und   streamlit run app.py
 Online gratis: Streamlit Community Cloud (siehe Anleitung im Chat)
@@ -51,7 +51,7 @@ GH_TOKEN = _clean(secret("GITHUB_TOKEN"))
 DATA_REPO = _clean(secret("DATA_REPO"))
 
 # ---------------- Regeln ----------------
-Q_MIN, Q_MAX, Q_HIDE = 1.40, 1.75, 1.35
+Q_MIN, Q_MAX, Q_HIDE = 1.70, 2.50, 1.35     # dein Quotenbereich (überall gleich)
 MARGE_OK, MARGE_MAX = 7.0, 9.0
 MIN_FROM, MIN_TO, MIN_STOP = 55, 80, 85
 VALUE_MIN = 5.0
@@ -500,9 +500,9 @@ def judge(t, minute, ht=False):
     if Q_MIN <= q <= Q_MAX:
         g.append("Quote im Zielbereich")
     elif q < Q_MIN:
-        y.append("Quote unter 1,40")
+        y.append("Quote unter 1,70")
     elif q <= 2.2:
-        y.append("Quote über 1,75 – Treffer eher unter 60 %")
+        y.append("Quote über 2,50")
     else:
         r.append("Quote zu hoch für den 60-%-Plan")
     if t["margin"] is None:
@@ -1020,7 +1020,7 @@ def ui():
         st.markdown(
             f'<div class="wr-kpis"><div><span>Setzen (2 %)</span><b>{de(bank_stake("go", bank))} €</b></div>'
             f'<div><span>Nur klein (1 %)</span><b>{de(bank_stake("small", bank))} €</b></div></div>'
-            '<p class="wr-small">Quote 1,40–1,75 · Marge ≤ 7 % (über 9 % rot) · Minute 55–80 · Value ≥ 5 % · max. 3 Wetten/Tag · Stopp nach 3 Verlusten · keine Kombis</p>'
+            '<p class="wr-small">Quote 1,70–2,50 · Marge ≤ 7 % (über 9 % rot) · Minute 55–80 · Value ≥ 5 % · max. 3 Wetten/Tag · Stopp nach 3 Verlusten · keine Kombis</p>'
             f'<p class="wr-small">API-Football übrig heute: {left}{odds_left}</p>', unsafe_allow_html=True)
     bank = st.session_state.get("bank", 100.0)
 
@@ -1341,9 +1341,9 @@ def judge_pre(t):
     if Q_MIN <= q <= Q_MAX:
         g.append("Quote im Zielbereich")
     elif q < Q_MIN:
-        y.append("Quote unter 1,40")
+        y.append("Quote unter 1,70")
     elif q <= 2.2:
-        y.append("Quote über 1,75 – Treffer eher unter 60 %")
+        y.append("Quote über 2,50")
     else:
         r.append("Quote zu hoch für den 60-%-Plan")
     if t["margin"] is None:
@@ -1884,9 +1884,9 @@ def judge_value(t):
     if Q_MIN <= q <= Q_MAX:
         g.append("Quote im Zielbereich")
     elif q < Q_MIN:
-        y.append("Quote unter 1,40")
+        y.append("Quote unter 1,70")
     elif q <= 2.2:
-        y.append("Quote über 1,75 – Treffer eher unter 60 %")
+        y.append("Quote über 2,50")
     else:
         r.append("Quote zu hoch für den 60-%-Plan")
     if v > 25:
@@ -1933,7 +1933,7 @@ def value_tab(bank):
     wahl = st.multiselect("Ligen (jede Liga kostet 1–2 Abfragen)", ids, default=default, format_func=lambda i: ligen[i][0], key="val_ligen")
     n_games = sum(1 for f in fx if f["league"]["id"] in wahl)
     meine = st.text_input("Meine Buchmacher (optional, mit Komma) – dann nur deren Quoten", placeholder="z. B. Bet365, Bwin, Unibet", key="val_books")
-    nur = st.toggle("Nur 1,40–1,75 und grün/gelb zeigen", value=True, key="val_nur")
+    nur = st.toggle("Nur 1,70–2,50 und grün/gelb zeigen", value=True, key="val_nur")
     st.markdown(f'<p class="wr-small"><b>{n_games} Spiele</b> in {len(wahl)} Ligen · API-Football übrig heute: {H(st.session_state.get("af_left", "?"))}</p>', unsafe_allow_html=True)
     if st.button(f"💎 {n_games} Spiele nach Value durchsuchen", type="primary", use_container_width=True, key="val_btn", disabled=not n_games):
         st.session_state["val_run"] = (date, tuple(wahl))
@@ -2168,7 +2168,7 @@ def quick_check(bank):
 # ---------------- 💬 Fragen: KI-Chat zu einem Live-Spiel ----------------
 CHAT_SYSTEM = """Du bist ein ehrlicher Fußball-Live-Wett-Analyst. Antworte immer auf Deutsch, kurz, direkt, mit Stichpunkten.
 Nutze NUR die Spieldaten unten (Live-Statistik, Modell-Chancen, Quoten). Erfinde keine Fakten (keine Aufstellungen, Verletzungen, News, Spielerstatistiken), die nicht in den Daten stehen – sag dann ehrlich, dass du das nicht weißt.
-Regeln des Nutzers: Quote 1,40–1,75; Marge bis 7 % ok, über 9 % nicht wetten; nur Minute 55–80, ab Minute 85 nie; 1. Halbzeit nur Minute 20–41;
+Regeln des Nutzers: Quote 1,70–2,50; Marge bis 7 % ok, über 9 % nicht wetten; nur Minute 55–80, ab Minute 85 nie; 1. Halbzeit nur Minute 20–41;
 Value ab +5 % (Chance × Quote − 1); Einsatz 1–2 % der Bankroll (grün 2 %, gelb 1 %); max. 3 Wetten am Tag; Stopp nach 3 Verlusten; keine Kombiwetten; Ziel ~60 % Trefferquote.
 Wenn nach einem Tipp gefragt wird: nenne höchstens 1–2 Wetten, jeweils mit Chance laut Modell, fairer Quote, Mindestquote (faire Quote × 1,05) und Einsatz in Euro. Wenn nichts zu den Regeln passt, sag klar „lieber nicht wetten“.
 Erkläre kurz das Warum mit Zahlen aus den Daten (xG, Torschüsse, Druck der letzten Minuten, Tempo, Spielstand).
@@ -2982,7 +2982,7 @@ def fit_summary(fits, who, minute, win=None):
         return ""
     lo_w, hi_w = win or (MIN_FROM, MIN_TO)
     in_window = lo_w <= minute <= hi_w
-    best = [f for f in fits if 3 <= f[1] <= 15 and Q_MIN <= f[3] <= Q_MAX and (f[4] or 0) >= VALUE_MIN]
+    best = [f for f in fits if GAP_MIN <= f[1] <= GAP_MAX and Q_MIN <= f[3] <= Q_MAX and (f[4] or 0) >= VALUE_MIN]
     agree = [f for f in fits if abs(f[1]) <= 5 and f[2] >= 0.55 and Q_MIN <= f[3] <= Q_MAX]
     clash = [f for f in fits if f[1] <= -10]
     out = []
@@ -2994,7 +2994,8 @@ def fit_summary(fits, who, minute, win=None):
     for k, d, p, q, v in sorted(clash, key=lambda x: x[1])[:2]:
         out.append(f'⚠️ <b>{H(who[k])}</b>: Markt sieht {de(-d, 0)} Punkte mehr als die Statistik – der Buchmacher weiß evtl. mehr (Rote Karte, Verletzung)')
     if not out:
-        out.append("Keine klare Übereinstimmung – lieber nicht wetten.")
+        out.append("Bei diesen Märkten (Sieg, Über/Unter 2,5, nächstes Tor) keine klare Übereinstimmung – lieber nicht wetten. "
+                   "Andere Linien (z. B. Über/Unter 3,5/4,5) prüft der Tipp oben auf der Seite mit.")
     head = "Urteil: Statistik vs. Quote"
     return (f'<div style="margin-top:10px;padding:8px 10px;border-radius:10px;background:rgba(180,80,26,.07)"><b>{head}</b>'
             + "".join(f'<p style="margin:6px 0">{x}</p>' for x in out) + '</div>')
@@ -3093,7 +3094,7 @@ def pre_vs_live_block(r):
         val = (p * b - 1) * 100 if p is not None and b else None
         if p is not None and (p > 0.995 or p < 0.005):
             val = None
-        out_plan = b is not None and not (Q_HIDE <= b <= 2.2)
+        out_plan = b is not None and not (Q_MIN <= b <= Q_MAX)
         col = ("var(--mut)" if out_plan or src_lab != "Statistik" else "var(--good)" if val is not None and val >= VALUE_MIN
                else "var(--bad)" if val is not None and val < 0 else "inherit")
         if k.startswith("NG") and r["gh"] + r["ga"] > 0:
@@ -3114,7 +3115,7 @@ def pre_vs_live_block(r):
                  (' · <i>Quote außerhalb deines Plans</i>' if out_plan else "") + '</div></div>')
         if src_lab != "Statistik":
             continue
-        if ch is not None and val is not None and ch >= 15 and val >= VALUE_MIN and Q_MIN <= b <= 2.2:
+        if ch is not None and val is not None and ch >= 15 and val >= VALUE_MIN and Q_MIN <= b <= Q_MAX:
             tips.append(f"✅ {who[k]}: vor dem Spiel {de(a)}, jetzt {de(b)} (+{de(ch, 0)} %) – die Statistik sieht {de(p * 100, 0)} %, das ist Value von +{de(val, 0)} %.")
         elif ch is not None and ch >= 25 and (val is None or val < 0):
             tips.append(f"⚠️ {who[k]}: Quote stark gestiegen ({de(a)} → {de(b)}), aber die Live-Statistik gibt das nicht her – kein Value.")
@@ -3126,7 +3127,7 @@ def pre_vs_live_block(r):
                 + "".join(f'<p style="margin:6px 0">{H(t)}</p>' for t in tips)
                 + f'<p class="wr-small" style="margin:6px 0 0">Vorab = letzter Stand vor Anpfiff ({H(src) or "keine Daten"}) · '
                   'Tief/Hoch = niedrigste und höchste Quote: vorab über alle Buchmacher und live, seit die App das Spiel abfragt (mit Minute) · '
-                  'Value grau = Quote außerhalb 1,35–2,20: dort ist die Statistik zu ungenau · '
+                  'Value grau = Quote außerhalb 1,70–2,50: dort ist die Statistik zu ungenau · '
                   'Passt? = Statistik vs. Markt-Chance (Live-Quote ohne Marge): ✅ bis 5 Punkte Unterschied, 📈 Statistik sieht mehr (Value-Chance), 📉 Markt sieht mehr (Vorsicht) · '
                   'Value = Statistik-Chance × Live-Quote − 1 · '
                   'Eine stark gestiegene Quote ist nur dann gut, wenn die Statistik sie auch hergibt.</p></div>', unsafe_allow_html=True)
@@ -3196,6 +3197,24 @@ def detail_body(bank):
     st.markdown(f'<p class="wr-small" style="text-align:right;margin:0">Stand {berlin_now().strftime("%H:%M:%S")}</p>', unsafe_allow_html=True)
     home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
     st.markdown(ov_card(r, compact=True), unsafe_allow_html=True)
+    # 🎯 Die EINE Wette für dieses Spiel – gleiche Regeln wie im Reiter „Tipps“
+    try:
+        qmin, qmax = st.session_state.get("tip_q", (TIP_QMIN, TIP_QMAX))
+        _, cs = tip_candidates(f, None, qmin, qmax)
+        tb = tip_best(cs)
+    except Exception:
+        cs, tb = [], None
+    if tb:
+        st.markdown(f'<div class="wr-status good" style="margin:4px 0 8px">🎯 <b>Tipp für dieses Spiel: {H(tb["lab"])} @ {de(tb["q"])}</b> · Chance {de(tb["p_st"] * 100, 0)} % · '
+                    f'Value +{de(tb["v"], 1)} % · Abstand +{de(tb["gap"], 0)} Punkte</div>', unsafe_allow_html=True)
+    elif r.get("has_stats"):
+        near = max((c for c in cs if c["v_st"] > 0), key=lambda c: c["v_st"], default=None)
+        why = ""
+        if near:
+            why = (f' Am nächsten dran: {H(near["lab"])} @ {de(near["q"])} (Value {de(near["v_st"], 1)} %'
+                   + (f', Abstand {("+" if near["gap"] >= 0 else "") + de(near["gap"], 0)} Punkte' if near.get("gap") is not None else "") + ').')
+        st.markdown(f'<div class="wr-status warn" style="margin:4px 0 8px">🎯 <b>Kein Tipp</b> nach deinen Regeln (Quote {de(qmin)}–{de(qmax)} · Value ≥ 5 % · Abstand 4–12).{why}</div>',
+                    unsafe_allow_html=True)
     t_spiel, t_quote, t_bm, t_wette, t_form = st.tabs(["Spiel", "Quoten", "Anbieter", "Wette", "Form"])
 
     with t_spiel:      # Statistik & Verlauf
@@ -3480,7 +3499,7 @@ def live_books_block(f, minute=None):
                 f'<span style="display:inline-block;margin:3px 4px 0 0;padding:3px 8px;border-radius:8px;font-size:.85rem;'
                 f'border:1px solid {"#C9A227" if pn else "var(--line)"};background:{"#FFF6D6" if pn else ("#E8F5EC" if q == best_q else "#fff")};'
                 f'font-weight:{700 if pn or q == best_q else 500}">{H(b)} {de(q)}</span>' for q, b, pn in qs)
-            vcol = "var(--mut)" if val is None or not (Q_HIDE <= best_q <= 2.2) else "var(--good)" if val >= VALUE_MIN else "var(--bad)" if val < 0 else "inherit"
+            vcol = "var(--mut)" if val is None or not (Q_MIN <= best_q <= Q_MAX) else "var(--good)" if val >= VALUE_MIN else "var(--bad)" if val < 0 else "inherit"
             body += ('<div style="padding:8px 0;border-top:1px solid var(--line)">'
                      f'<div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline"><b>{H(lab)}{star}</b>'
                      f'<span style="white-space:nowrap"><b style="font-size:1.15rem;color:var(--good)">{de(best_q)}</b> <span class="wr-small">{H(best_b)}</span></span></div>'
@@ -3596,7 +3615,7 @@ def triple_card(g, row):
     t_st = f'📊 Statistik {de(row["p_st"] * 100, 0)} % · Value {("+" if row["v_st"] >= 0 else "") + de(row["v_st"], 1)} %'
     t_pin = (f'📌 Pinnacle {de(row["p_pin"] * 100, 0)} % (fair {de(1 / row["p_pin"])}) · {("+" if row["v_pin"] >= 0 else "") + de(row["v_pin"], 1)} %'
              if row["p_pin"] else "📌 Pinnacle: keine Live-Quote")
-    t_q = f'💶 Quote {de(row["q"])} ({H(row["src"])}) {"im Plan 1,40–1,75" if ok_q else "außerhalb 1,40–1,75"}'
+    t_q = f'💶 Quote {de(row["q"])} ({H(row["src"])}) {"im Plan 1,70–2,50" if ok_q else "außerhalb 1,70–2,50"}'
     return (f'<div class="wr-card" style="margin-bottom:10px;border:2px solid {"var(--good)" if allok else "#E0A800"}">'
             f'<div class="wr-small">{r["minute"]}\' · {H(f["league"].get("name", ""))}</div>'
             f'<h4 style="margin:2px 0 6px">{H(f["teams"]["home"]["name"])} {r["gh"]}:{r["ga"]} {H(f["teams"]["away"]["name"])}</h4>'
@@ -3669,7 +3688,7 @@ def triple_body(bank):
         with st.expander(f"⚠️ 2 von 3 passen ({len(two)}) – nur beobachten"):
             st.markdown("".join(triple_card(g, row) for g, row in two[:15]), unsafe_allow_html=True)
     st.markdown('<p class="wr-small"><b>Die 3 Prüfungen:</b> 📊 Statistik – dein Modell sieht mind. 5 % Value bei dieser Quote · '
-                '📌 Pinnacle – die Quote liegt über der fairen Pinnacle-Live-Quote (ohne Marge) · 💶 Quote – Betano (sonst normale Live-Quote) liegt in deinem Plan 1,40–1,75. '
+                '📌 Pinnacle – die Quote liegt über der fairen Pinnacle-Live-Quote (ohne Marge) · 💶 Quote – Betano (sonst normale Live-Quote) liegt in deinem Plan 1,70–2,50. '
                 'Pinnacle live nur für größere Ligen. Wetten ab 18.</p>', unsafe_allow_html=True)
 
 
@@ -4275,9 +4294,9 @@ def judge_tennis(t, src):
     if Q_MIN <= q <= Q_MAX:
         g.append("Quote im Zielbereich")
     elif q < Q_MIN:
-        y.append("Quote unter 1,40")
+        y.append("Quote unter 1,70")
     elif q <= 2.2:
-        y.append("Quote über 1,75 – Treffer eher unter 60 %")
+        y.append("Quote über 2,50")
     else:
         r.append("Quote zu hoch für den 60-%-Plan")
     if v > 25:
@@ -4639,7 +4658,7 @@ def bookie_block(f, books, compact=False):
                     f'<div><span>Value</span><b style="color:{"var(--good)" if r_["value"] >= VALUE_MIN else "inherit"}">{"+" if r_["value"] >= 0 else ""}{de(r_["value"], 1)} %</b></div></div></div>')
     else:
         likely = sorted([c for c in cands if Q_MIN <= c[1]["best"] <= Q_MAX], key=lambda c: -c[1]["p"])[:1]
-        top = ('<div class="wr-card"><b>Kein Value in deinem Quotenbereich (1,40–1,75).</b> Alle Buchmacher liegen unter der fairen Quote.'
+        top = ('<div class="wr-card"><b>Kein Value in deinem Quotenbereich (1,70–2,50).</b> Alle Buchmacher liegen unter der fairen Quote.'
                + (f'<p class="wr-small" style="margin:6px 0 0">Wahrscheinlichster Tipp in deinem Bereich: <b>{H(_bk_label(likely[0][0], likely[0][1]["sel"], home, away))}</b> '
                   f'– beste Quote {de(likely[0][1]["best"])} bei {H(likely[0][1]["book"])} ({de(likely[0][1]["p"] * 100, 0)} %, Value {de(likely[0][1]["value"], 1)} %).</p>' if likely else "")
                + '</div>')
@@ -4652,7 +4671,7 @@ def bookie_block(f, books, compact=False):
         for r_ in d["rows"]:
             star = " ⭐" if r_["p"] and r_["p"] == pmax else ""
             vtxt = (("+" if r_["value"] >= 0 else "") + de(r_["value"], 1) + " %") if r_["value"] is not None else "–"
-            vcol = "var(--mut)" if r_["value"] is None or not (Q_HIDE <= r_["best"] <= 2.2) else "var(--good)" if r_["value"] >= VALUE_MIN else "var(--bad)" if r_["value"] < 0 else "inherit"
+            vcol = "var(--mut)" if r_["value"] is None or not (Q_MIN <= r_["best"] <= Q_MAX) else "var(--good)" if r_["value"] >= VALUE_MIN else "var(--bad)" if r_["value"] < 0 else "inherit"
             others = " · ".join((f'<b style="color:#8A6A00">{H(b)} {de(q)}</b>' if "pinnacle" in norm(b) else f'{H(b)} {de(q)}') for q, b in r_["all"][1:6])
             body += ('<div style="padding:8px 0;border-top:1px solid var(--line)">'
                      f'<div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline"><b>{H(_bk_label(g, r_["sel"], home, away))}{star}</b>'
@@ -4763,7 +4782,7 @@ def ht_pre_vs_live_block(r):
         if p is not None and (p > 0.995 or p < 0.005):
             p = None   # schon entschieden (z. B. HZ Über 0,5 nach einem Tor)
         val = (p * b - 1) * 100 if p is not None and b else None
-        out_plan = b is not None and not (Q_HIDE <= b <= 2.2)
+        out_plan = b is not None and not (Q_MIN <= b <= Q_MAX)
         col = ("var(--mut)" if out_plan else "var(--good)" if val is not None and val >= VALUE_MIN
                else "var(--bad)" if val is not None and val < 0 else "inherit")
         ch = (b / a - 1) * 100 if a and b else None
@@ -4800,7 +4819,7 @@ def ht_pre_vs_live_block(r):
                 f'<div style="margin-top:6px">{rows}</div>'
                 + fit_summary(fits, who, minute, (20, 41))
                 + f'<p class="wr-small" style="margin:6px 0 0">Vorab = letzter Stand vor Anpfiff ({H(src) or "keine Daten"}) · Statistik = Chance bis zur Pause laut Live-Daten · '
-                  'Value grau = Quote außerhalb 1,35–2,20.</p></div>', unsafe_allow_html=True)
+                  'Value grau = Quote außerhalb 1,70–2,50.</p></div>', unsafe_allow_html=True)
 
 
 # ---------------- ✅ Passt: Statistik und Quote einig – Tor kommt / kein Tor mehr ----------------
@@ -4891,7 +4910,7 @@ def fit_card(r, bank):
     if not in_win:
         why.append(f"Minute {minute}: außerhalb 55–80" + (" – ab 85 nicht mehr setzen" if minute >= MIN_STOP else ""))
     if q and not in_plan:
-        why.append("Quote außerhalb 1,40–1,75")
+        why.append("Quote außerhalb 1,70–2,50")
     if val is not None and val < 0:
         why.append("Richtung stimmt, aber die Quote ist fair bis knapp – die Marge frisst den Vorteil. Nur setzen, wenn deine Quote über der Mindestquote liegt.")
     stake = de(bank_stake(lvl, bank)) + " €" if lvl != "no" else "–"
@@ -5462,7 +5481,7 @@ def bb_ou_pre_block(g, books, home, away):
             p = (po if side == "O" else 1 - po) if po is not None else None
             val = (p * q - 1) * 100 if p is not None else None
             ok = Q_MIN <= q <= Q_MAX
-            col = ("var(--mut)" if not (Q_HIDE <= q <= 2.2) or val is None else "var(--good)" if val >= VALUE_MIN
+            col = ("var(--mut)" if not (Q_MIN <= q <= Q_MAX) or val is None else "var(--good)" if val >= VALUE_MIN
                    else "var(--bad)" if val < 0 else "inherit")
             if val is not None and ok and val >= 0 and (best is None or val > best[0]):
                 best = (val, f"{lab} {de(ln, 1)}", q, b, p)
@@ -5482,7 +5501,7 @@ def bb_ou_pre_block(g, books, home, away):
                f'<div class="wr-chips"><div><span>Chance</span><b>{de(best[4] * 100, 0)} %</b></div><div><span>Faire Quote</span><b>{de(1 / best[4])}</b></div>'
                f'<div><span>Value</span><b>+{de(best[0], 1)} %</b></div></div></div>')
     else:
-        tip = '<p class="wr-small" style="margin:8px 0 0">Kein Value in deinem Quotenbereich (1,40–1,75) – alle Linien fair bepreist.</p>'
+        tip = '<p class="wr-small" style="margin:8px 0 0">Kein Value in deinem Quotenbereich (1,70–2,50) – alle Linien fair bepreist.</p>'
     st.markdown('<div class="wr-h2">🏀 Über/Unter Punkte</div><div class="wr-card">' + head + tip + rows
                 + '<p class="wr-small" style="margin:6px 0 0">Grün = beste Quote mit Buchmacher. Chance = Normalverteilung um die faire Gesamtpunktzahl '
                   f'(Streuung ±{de(sd, 0)} Punkte).</p></div>', unsafe_allow_html=True)
@@ -5702,7 +5721,7 @@ def bb_detail(bank):
 def _bb_row(label, q, p, note=""):
     val = (p * q - 1) * 100 if (p is not None and q) else None
     in_plan = q is not None and Q_MIN <= q <= Q_MAX
-    col = ("var(--mut)" if (q and not Q_HIDE <= q <= 2.2) else "var(--good)" if (val is not None and val >= VALUE_MIN)
+    col = ("var(--mut)" if (q and not Q_MIN <= q <= Q_MAX) else "var(--good)" if (val is not None and val >= VALUE_MIN)
            else "var(--bad)" if (val is not None and val < 0) else "inherit")
     html_ = ('<div style="padding:8px 0;border-top:1px solid var(--line)">'
              f'<div style="display:flex;justify-content:space-between;gap:8px"><b>{H(label)}</b><span style="white-space:nowrap"><b style="font-size:1.1rem">{de(q) if q else "–"}</b>'
