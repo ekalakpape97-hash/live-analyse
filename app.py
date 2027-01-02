@@ -3433,7 +3433,8 @@ def oa_markets(ev):
                     k = "1" if o.get("name") == home else "2" if o.get("name") == away else "X" if norm(o.get("name")) == "draw" else None
                     if k:
                         out.setdefault("1X2", {}).setdefault(k, []).append((q, title, pin))
-                elif mk.get("key") == "totals" and o.get("point") is not None:
+                elif mk.get("key") == "totals" and o.get("point") is not None and round(float(o["point"]) * 2) % 2 == 1 \
+                        and abs(float(o["point"]) * 2 - round(float(o["point"]) * 2)) < 1e-6:     # nur x,5-Linien
                     g = f"OU:{float(o['point']):g}"
                     k = "O" if norm(o.get("name")) == "over" else "U"
                     out.setdefault(g, {}).setdefault(k, []).append((q, title, pin))
@@ -3541,7 +3542,7 @@ def pick_live_all(od):
                     out[("1X2", k)] = q
             elif re.search(r"^(over/under line|over/under|match goals)$", name) and val in ("over", "under"):
                 ln = fnum(v.get("handicap"))
-                if ln is not None:
+                if ln is not None and abs(ln * 2 - round(ln * 2)) < 1e-6 and round(ln * 2) % 2 == 1:   # nur x,5-Linien (keine asiatischen 3,75/4,0)
                     out[(f"OU:{ln:g}", "O" if val == "over" else "U")] = q
     return out
 
