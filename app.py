@@ -1041,9 +1041,11 @@ def ui():
     with tab_tip:
         tips_tab(bank)
     with tab_bets:
-        sub_b, sub_acc = st.tabs(["📒 Meine Wetten", "🎯 App-Genauigkeit"])
+        sub_b, sub_test, sub_acc = st.tabs(["📒 Wetten", "🧪 Testlauf", "🎯 Genauigkeit"])
         with sub_b:
             bets_tab(bank)
+        with sub_test:
+            test_tab()
         with sub_acc:
             accuracy_tab()
     with tab_live:
@@ -3754,6 +3756,7 @@ def tip_candidates(f, events, qmin, qmax):
             p_mk = pmk.get(k)
             gap = (p_st - p_mk) * 100 if p_mk is not None else None
             cands.append({"lab": lab, "code": code, "q": q, "src": src, "p": p, "p_st": p_st, "p_pin": p_pin, "p_mk": p_mk, "gap": gap,
+                          "ng2": g == "NG" and bool(lvm.get("NG_2WAY")),
                           "v": v, "v_st": v_st, "v_pin": v_pin, "ok_st": v_st >= VALUE_MIN, "ok_pin": (v_pin >= 0) if v_pin is not None else None,
                           "ok_gap": gap is not None and GAP_MIN <= gap <= GAP_MAX})
     return r, cands
@@ -3847,6 +3850,10 @@ def tips_body(bank):
             if sus:
                 warn.append((r, max(sus, key=lambda c: c["gap"])))
     tips.sort(key=lambda x: x[1]["v"], reverse=True)
+    try:
+        test_log(tips)
+    except Exception:
+        pass
     st.markdown(f'<p class="wr-small">{len(cand)} Spiele geprüft · {n_stats} mit Statistik · Stand {berlin_now().strftime("%H:%M")}</p>', unsafe_allow_html=True)
     def warn_box():
         if warn:
@@ -6324,6 +6331,210 @@ def accuracy_tab():
         f'{x["t"][:10]};{x["lg"]};{x["h"]};{x["a"]};{x["cp"]};{x["gh"]}:{x["ga"]};{de(x["p1"] * 100, 0)};{de(x["nh"] * 100, 0)};{de(x["na"] * 100, 0)};'
         f'{de(x["po25"] * 100, 0) if x.get("po25") is not None else ""};{x["ft"][0]}:{x["ft"][1]};{x["goal"]};{x.get("next") or ""}' for x in fin)
     st.download_button("⬇️ Prognosen als CSV", csv.encode("utf-8-sig"), "prognosen.csv", "text/csv", use_container_width=True)
+
+
+# ---------------- 🧪 Testlauf: Tipps automatisch als Papier-Wetten mitschreiben (ohne echtes Geld) ----------------
+TEST_PATH = "testlauf.json"
+
+
+@st.cache_resource
+def _test_store():
+    return {"data": {"bets": [], "target": 40, "start": 10.0, "active": True}, "sha": None, "loaded": False, "dirty": 0, "last_save": 0.0, "err": None}
+
+
+def test_get():
+    ts = _test_store()
+    if not ts["loaded"]:
+        ts["loaded"] = True
+        if GH_TOKEN and DATA_REPO:
+            try:
+                r = requests.get(f"https://api.github.com/repos/{DATA_REPO}/contents/{TEST_PATH}", headers=_gh_headers(), timeout=15)
+                if r.status_code == 200:
+                    import base64
+                    js = r.json()
+                    d = json.loads(base64.b64decode(js["content"]).decode("utf-8"))
+                    ts["data"].update(d)
+                    ts["sha"] = js.get("sha")
+            except Exception as e:
+                ts["err"] = str(e)
+    return ts["data"]
+
+
+def test_save(force=False):
+    import time as _t, base64
+    ts = _test_store()
+    if not (GH_TOKEN and DATA_REPO) or not ts["dirty"]:
+        return False
+    if not force and _t.time() - ts["last_save"] < 120:
+        return False
+    body = {"message": f"Testlauf {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')}",
+            "content": base64.b64encode(json.dumps(ts["data"], ensure_ascii=False, separators=(",", ":")).encode("utf-8")).decode("ascii")}
+    if ts.get("sha"):
+        body["sha"] = ts["sha"]
+    try:
+        r = requests.put(f"https://api.github.com/repos/{DATA_REPO}/contents/{TEST_PATH}", headers=_gh_headers(), json=body, timeout=20)
+        if r.status_code in (200, 201):
+            ts["sha"] = r.json().get("content", {}).get("sha")
+            ts["dirty"], ts["last_save"], ts["err"] = 0, _t.time(), None
+            return True
+        ts["err"] = f"GitHub {r.status_code}"
+        if r.status_code == 409:
+            ts["loaded"] = False
+    except Exception as e:
+        ts["err"] = str(e)
+    return False
+
+
+def test_log(tips):
+    """Jeder angezeigte Tipp wird einmal pro Spiel als Papier-Wette gespeichert (bis das Ziel erreicht ist)."""
+    d = test_get()
+    if not d.get("active", True):
+        return
+    have = {b["fid"] for b in d["bets"]}
+    for r, c in tips:
+        if len(d["bets"]) >= d.get("target", 40):
+            break
+        if r["fid"] in have:
+            continue
+        f = r["f"]
+        d["bets"].append({"fid": r["fid"], "t": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                          "home": f["teams"]["home"]["name"], "away": f["teams"]["away"]["name"], "hid": f["teams"]["home"]["id"],
+                          "league": f["league"].get("name", ""), "code": c["code"], "label": c["lab"], "q": round(c["q"], 2),
+                          "p": round(c["p_st"], 4), "v": round(c["v"], 2), "gap": round(c["gap"], 1) if c.get("gap") is not None else None,
+                          "minute": r["minute"], "score_at": [r["gh"], r["ga"]], "ng2": bool(c.get("ng2")), "live": True, "status": "offen", "result": None})
+        have.add(r["fid"])
+        _test_store()["dirty"] += 1
+    test_save()
+
+
+def test_settle():
+    d = test_get()
+    n = 0
+    for b in d["bets"]:
+        if b["status"] != "offen":
+            continue
+        try:
+            fx = fixture_by_id(b["fid"])
+        except Exception:
+            continue
+        if not fx:
+            continue
+        stt, txt, prov = evaluate_bet(b, fx)
+        if b["code"].startswith("NG:") and b.get("ng2") and not prov and stt == "verloren" and "nächstes Tor" not in txt:
+            stt, txt = "zurück", txt + " – kein Tor mehr, Einsatz zurück (2-Weg-Markt)"
+        b["now"] = txt
+        if not prov and stt != "offen":
+            b["status"], b["result"] = stt, txt
+            n += 1
+            _test_store()["dirty"] += 1
+    if n:
+        test_save(force=True)
+    return n
+
+
+def _sim(bets, start, mode, val):
+    """Bankroll-Verlauf: mode 'flat' (fester Einsatz in €) oder 'pct' (Prozent der aktuellen Bankroll)."""
+    bank, peak, dd, curve = start, start, 0.0, [start]
+    for b in bets:
+        stake = min(bank, val if mode == "flat" else bank * val / 100)
+        if stake <= 0:
+            break
+        if b["status"] == "gewonnen":
+            bank += stake * (b["q"] - 1)
+        elif b["status"] == "verloren":
+            bank -= stake
+        peak = max(peak, bank)
+        dd = max(dd, (peak - bank) / peak * 100 if peak else 0)
+        curve.append(bank)
+    return bank, dd, curve
+
+
+def test_tab():
+    d = test_get()
+    ts = _test_store()
+    if not (GH_TOKEN and DATA_REPO):
+        st.markdown('<div class="wr-status warn">Ohne <b>GITHUB_TOKEN</b> + <b>DATA_REPO</b> geht der Testlauf beim App-Neustart verloren '
+                    '(Streamlit schläft nach einiger Zeit ohne Nutzung ein).</div>', unsafe_allow_html=True)
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        d["target"] = int(st.number_input("Spiele", 10, 200, int(d.get("target", 40)), 10, key="tl_target"))
+    with c2:
+        d["start"] = float(st.number_input("Start €", 1.0, 10000.0, float(d.get("start", 10.0)), 5.0, key="tl_start"))
+    with c3:
+        d["active"] = st.toggle("Aktiv", value=bool(d.get("active", True)), key="tl_active")
+    if st.button("🔄 Ergebnisse abgleichen", key="tl_settle", use_container_width=True):
+        fixture_by_id.clear()
+    with st.spinner("Gleiche beendete Spiele ab …"):
+        test_settle()
+    bets = d["bets"]
+    done = [b for b in bets if b["status"] in ("gewonnen", "verloren", "zurück")]
+    won = sum(1 for b in done if b["status"] == "gewonnen")
+    lost = sum(1 for b in done if b["status"] == "verloren")
+    rate = won / (won + lost) * 100 if won + lost else 0
+    prog = len(bets) / max(1, d["target"])
+    st.markdown(f'<div class="wr-card"><b>🧪 Testlauf: {len(bets)} / {d["target"]} Spiele</b>'
+                f'<div class="wr-bar" style="margin:8px 0"><i style="width:{min(prog, 1) * 100:.0f}%;background:var(--acc)"></i></div>'
+                f'<div class="wr-chips" style="grid-template-columns:repeat(2,1fr)"><div><span>Aufgegangen</span><b style="color:var(--good)">{won}</b></div>'
+                f'<div><span>Verloren</span><b style="color:var(--bad)">{lost}</b></div><div><span>Trefferquote</span><b>{de(rate, 0)} %</b></div>'
+                f'<div><span>Noch offen</span><b>{len(bets) - len(done)}</b></div></div>'
+                '<p class="wr-small" style="margin:6px 0 0">Jeder Tipp aus „🎯 Tipps“ wird automatisch als Papier-Wette gespeichert – 1 pro Spiel, ohne echtes Geld. '
+                'Läuft nur, solange die App offen ist (am besten „Auto alle 2 Min.“ an). Nach Abpfiff wird ausgewertet.</p></div>', unsafe_allow_html=True)
+    if not done:
+        return
+    avg_q = sum(b["q"] for b in done if b["status"] != "zurück") / max(1, won + lost)
+    need = 100 / avg_q if avg_q else 0
+    start = d["start"]
+    strat = [("Fester Einsatz 1 €", "flat", 1.0), ("2 % der Bankroll", "pct", 2.0), ("5 % der Bankroll", "pct", 5.0), ("10 % der Bankroll", "pct", 10.0)]
+    res = [(n_, *_sim(done, start, m_, v_)) for n_, m_, v_ in strat]
+    rows = "".join(f'<div style="display:grid;grid-template-columns:1fr auto auto;gap:10px;padding:6px 0;border-top:1px solid var(--line)">'
+                   f'<b>{H(n_)}</b><span>{de(start)} € → <b style="color:{"var(--good)" if fb >= start else "var(--bad)"}">{de(fb)} €</b></span>'
+                   f'<span class="wr-small">max. Minus {de(dd, 0)} %</span></div>' for n_, fb, dd, _ in res)
+    roi = sum((b["q"] - 1) if b["status"] == "gewonnen" else -1 if b["status"] == "verloren" else 0 for b in done) / max(1, won + lost) * 100
+    st.markdown(f'<div class="wr-card"><b>💶 Was aus {de(start)} € geworden wäre</b> <span class="wr-small">· Ø Quote {de(avg_q)} · nötig zum Plus: {de(need, 0)} % Treffer · '
+                f'Rendite pro Wette {("+" if roi >= 0 else "") + de(roi, 1)} %</span>{rows}</div>', unsafe_allow_html=True)
+    # Aufschlüsselung für die Strategie
+    def brk(keyf, title):
+        g = {}
+        for b in done:
+            if b["status"] == "zurück":
+                continue
+            g.setdefault(keyf(b), []).append(b)
+        out = ""
+        for k, lst in sorted(g.items(), key=lambda x: -len(x[1])):
+            w = sum(1 for b in lst if b["status"] == "gewonnen")
+            r_ = sum((b["q"] - 1) if b["status"] == "gewonnen" else -1 for b in lst) / len(lst) * 100
+            out += (f'<div style="display:flex;justify-content:space-between;padding:4px 0;border-top:1px solid var(--line)"><span>{H(k)}</span>'
+                    f'<span>{w}/{len(lst)} · <b style="color:{"var(--good)" if r_ >= 0 else "var(--bad)"}">{("+" if r_ >= 0 else "") + de(r_, 0)} %</b></span></div>')
+        return f'<div class="wr-card"><b>{title}</b>{out}</div>' if out else ""
+    mk_name = lambda b: {"1X2": "Sieg/Unentschieden", "OU": "Über/Unter", "NG": "Nächstes Tor"}.get(b["code"].split(":")[0], b["code"])
+    band = lambda b: "1,70–1,89" if b["q"] < 1.9 else "1,90–2,19" if b["q"] < 2.2 else "2,20–2,50"
+    vband = lambda b: "Value 5–10 %" if b["v"] < 10 else "Value 10–20 %" if b["v"] < 20 else "Value über 20 %"
+    st.markdown(brk(mk_name, "Nach Markt") + brk(band, "Nach Quote") + brk(vband, "Nach Value"), unsafe_allow_html=True)
+    # Strategie-Vorschlag
+    if won + lost >= 30 and roi > 0:
+        best = max(res[:3], key=lambda x: x[1] - x[2] * start / 100)
+        txt = (f'✅ <b>Nach {won + lost} Wetten im Plus.</b> Vorschlag: <b>{H(best[0])}</b>, nur die Märkte/Quoten mit positiver Rendite oben behalten, '
+               'max. 3 Wetten am Tag, Stopp nach 3 Verlusten. Erst nach 100+ Wetten mit echtem Geld und kleinem Einsatz starten.')
+        cls = "good"
+    elif won + lost >= 30:
+        txt = (f'❌ <b>Nach {won + lost} Wetten im Minus.</b> So nicht mit echtem Geld spielen. Schick mir einen Screenshot dieser Seite – '
+               'dann stelle ich die Regeln (Quote, Value, Abstand, Minute) nach.')
+        cls = "bad"
+    else:
+        txt = f'⏳ Noch zu wenig Daten ({won + lost} ausgewertet). Aussagekräftig ab ca. 30–40 Wetten – danach entsteht hier ein Strategie-Vorschlag.'
+        cls = "warn"
+    st.markdown(f'<div class="wr-status {cls}">{txt}</div>', unsafe_allow_html=True)
+    lst = "".join(f'<div style="padding:6px 0;border-top:1px solid var(--line)"><b>{H(b["home"])} – {H(b["away"])}</b> <span class="wr-small">{b["minute"]}\' · '
+                  f'{b["score_at"][0]}:{b["score_at"][1]}</span><br>{H(b["label"])} @ {de(b["q"])} · '
+                  f'<b style="color:{"var(--good)" if b["status"] == "gewonnen" else "var(--bad)" if b["status"] == "verloren" else "var(--mut)"}">{H(b["status"])}</b>'
+                  f' <span class="wr-small">{H(b.get("result") or b.get("now") or "")}</span></div>' for b in reversed(bets))
+    with st.expander(f"Alle {len(bets)} Test-Wetten"):
+        st.markdown(f'<div class="wr-card">{lst}</div>', unsafe_allow_html=True)
+    if st.button("🗑️ Testlauf neu starten", key="tl_reset"):
+        d["bets"] = []
+        ts["dirty"] += 1
+        test_save(force=True)
+        st.rerun()
 
 
 def bets_tab(bank):
