@@ -3771,6 +3771,62 @@ def tip_best(cands):
     return ok[0]
 
 
+MKT_VMIN = 3.0      # Markt-Tipp: Betano mind. 3 % über fairer Pinnacle-Quote
+
+
+def mkt_candidate(f, events, qmin, qmax):
+    """Spiel ohne Statistik: Betano (sonst bester Buchmacher) gegen faire Live-Pinnacle-Quote."""
+    ev = oa_find_event(events, f) if events else None
+    if not ev:
+        return None
+    mk = oa_markets(ev)
+    home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
+    best = None
+    for g, sels_d in mk.items():
+        sels = ["1", "X", "2"] if g == "1X2" else ["O", "U"]
+        pin = {k: next((q for q, _, p in sels_d.get(k, []) if p), None) for k in sels}
+        if not all(pin.values()):
+            continue
+        s_ = sum(1 / q for q in pin.values())
+        if not 1.0 < s_ < 1.12:
+            continue
+        for k in sels:
+            p = (1 / pin[k]) / s_
+            offers = [(q, t) for q, t, pn in sels_d.get(k, []) if not pn]
+            bet = next(((q, t) for q, t in offers if "betano" in norm(t)), None) or (max(offers) if offers else None)
+            if not bet or not (qmin <= bet[0] <= qmax):
+                continue
+            v = (p * bet[0] - 1) * 100
+            if v < MKT_VMIN:
+                continue
+            lab = ({"1": f"Sieg {home}", "X": "Unentschieden", "2": f"Sieg {away}"}[k] if g == "1X2"
+                   else ("Über " if k == "O" else "Unter ") + de(float(g[3:]), 1) + " Tore")
+            code = f"1X2:{k}" if g == "1X2" else f"OU:{k}:{float(g[3:]):g}"
+            c = {"lab": lab, "code": code, "q": bet[0], "src": bet[1], "p": p, "p_st": p, "pin_q": pin[k], "fair": 1 / p, "v": v,
+                 "gap": None, "mkt": True, "betano": "betano" in norm(bet[1])}
+            if best is None or (c["betano"], c["v"]) > (best["betano"], best["v"]):
+                best = c
+    return best
+
+
+def mkt_card(r, c, bank):
+    f = r["f"]
+    home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
+    stake = round(bank * 0.02, 2)
+    return (f'<div class="wr-card oc" style="border:2px solid #4A6FA5;margin-bottom:6px">'
+            f'<div class="oc-top"><span class="oc-min">{r["minute"]}\'</span><span class="oc-lg">{H(f["league"].get("name", ""))}</span>'
+            f'<span class="oc-tag" style="background:#E6EEF8;color:#2D4F80">📌 Markt-Tipp</span></div>'
+            f'<div class="oc-score"><span class="h">{H(home)}</span><b>{r["gh"]}:{r["ga"]}</b><span class="a">{H(away)}</span></div>'
+            f'<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;background:#F5F3F0;border-radius:12px;padding:10px 12px">'
+            f'<div><div class="wr-small" style="text-transform:uppercase;letter-spacing:.05em;font-weight:600">Die Wette</div><b style="font-size:1.15rem">{H(c["lab"])}</b></div>'
+            f'<div style="text-align:right"><b style="font-size:1.6rem;font-family:var(--d)">{de(c["q"])}</b><div class="wr-small">{H(c["src"])}</div></div></div>'
+            f'<div class="oc-tiles" style="margin-top:8px"><div><span>Chance</span><b>{de(c["p"] * 100, 0)} %</b><small>laut Pinnacle</small></div>'
+            f'<div><span>Faire Quote</span><b>{de(c["fair"])}</b><small>Pinnacle {de(c["pin_q"])}</small></div>'
+            f'<div><span>Value</span><b style="color:var(--good)">+{de(c["v"], 1)} %</b><small>Einsatz {de(stake)} €</small></div></div>'
+            f'<p class="wr-small" style="margin:8px 0 0">Kein Live-Statistik-Modell – nur Markt: {H(c["src"])} bietet mehr als die faire Pinnacle-Quote.'
+            f'{"" if c["betano"] else " Betano hat diese Quote gerade nicht – bei Betano prüfen, ob sie mind. " + de(c["fair"] * 1.03) + " bietet."}</p></div>')
+
+
 def tip_card(r, c, bank, idx):
     f = r["f"]
     home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
@@ -3835,13 +3891,15 @@ def tips_body(bank):
                     unsafe_allow_html=True)
         return
     events_by_key, keys = {}, {}      # Pinnacle (The Odds API) vorerst aus
-    tips, n_stats, warn = [], 0, []
+    tips, n_stats, warn, nostat = [], 0, [], []
     for f in cand:
         try:
             r, cs = tip_candidates(f, events_by_key.get(keys.get(f["fixture"]["id"])), qmin, qmax)
         except Exception:
             continue
         n_stats += bool(r.get("has_stats"))
+        if not r.get("has_stats"):
+            nostat.append((f, r))
         b = tip_best(cs)
         if b:
             tips.append((r, b))
@@ -3850,11 +3908,47 @@ def tips_body(bank):
             if sus:
                 warn.append((r, max(sus, key=lambda c: c["gap"])))
     tips.sort(key=lambda x: x[1]["v"], reverse=True)
+    # 📌 Markt-Tipps für Spiele ohne Statistik: Betano gegen Live-Pinnacle (The Odds API)
+    mtips, left, n_mk = [], None, 0
+    if nostat and ODDS_KEY and st.session_state.get("tip_mkt", True):
+        keys = {}
+        for f, r in nostat:
+            try:
+                keys[r["fid"]] = oa_sport_for(f)
+            except Exception:
+                keys[r["fid"]] = None
+        evs = {}
+        for sk in {k for k in keys.values() if k}:
+            try:
+                evs[sk], left, _ = oa_odds(sk, int(_t.time() // 300))
+            except Exception:
+                pass
+        n_mk = sum(1 for f, r in nostat if keys.get(r["fid"]) in evs)
+        for f, r in nostat:
+            c = mkt_candidate(f, evs.get(keys.get(r["fid"])), qmin, qmax)
+            if c:
+                mtips.append((r, c))
+        mtips.sort(key=lambda x: x[1]["v"], reverse=True)
     try:
-        test_log(tips)
+        test_log(tips + mtips)
     except Exception:
         pass
-    st.markdown(f'<p class="wr-small">{len(cand)} Spiele geprüft · {n_stats} mit Statistik · Stand {berlin_now().strftime("%H:%M")}</p>', unsafe_allow_html=True)
+    st.markdown(f'<p class="wr-small">{len(cand)} Spiele geprüft · {n_stats} mit Statistik · {len(nostat)} ohne'
+                + (f' (davon {n_mk} mit Live-Pinnacle)' if nostat and ODDS_KEY and st.session_state.get("tip_mkt", True) else "")
+                + (f' · Odds-API-Credits übrig: {H(left)}' if left else "") + f' · Stand {berlin_now().strftime("%H:%M")}</p>', unsafe_allow_html=True)
+    def mkt_box():
+        if mtips:
+            st.markdown(f'<div class="wr-h2">📌 {len(mtips)} Markt-Tipp{"s" if len(mtips) != 1 else ""} – Spiele ohne Statistik</div>', unsafe_allow_html=True)
+            for r, c in mtips:
+                st.markdown(mkt_card(r, c, bank), unsafe_allow_html=True)
+                m1, m2 = st.columns(2)
+                with m1:
+                    if st.button("💾 Speichern", key=f"mkt_save_{r['fid']}_{c['code']}", use_container_width=True):
+                        st.toast(f"{c['lab']} @ {de(c['q'])}: {tip_save(r, c, bank)}")
+                with m2:
+                    if st.button("📊 Spiel öffnen", key=f"mkt_open_{r['fid']}", use_container_width=True):
+                        st.session_state["detail_fid"] = r["fid"]
+                        st.rerun()
     def warn_box():
         if warn:
             with st.expander(f"⚠️ Verdächtig großer Abstand ({len(warn)}) – nicht genommen"):
@@ -3866,6 +3960,9 @@ def tips_body(bank):
                     '(Verletzung, Rote Karte, Wechsel, Verzögerung).</p></div>' for r, c in warn), unsafe_allow_html=True)
     if not tips:
         warn_box()
+        mkt_box()
+        if mtips:
+            return
         st.markdown('<div class="es"><div class="i">🧘</div><div class="t">Gerade keine Wette</div>'
                     f'<div class="x">In keinem Spiel passen Statistik und eine Quote ab {de(qmin)} zusammen. Warten ist auch eine Entscheidung.</div></div>',
                     unsafe_allow_html=True)
@@ -3882,6 +3979,7 @@ def tips_body(bank):
                 st.session_state["detail_fid"] = r["fid"]
                 st.rerun()
     warn_box()
+    mkt_box()
     st.markdown('<p class="wr-small">Pro Spiel wird nur die <b>beste</b> Wette gezeigt. Bedingungen: Quote im gewählten Bereich · Statistik sieht mind. 5 % Value · '
                 'Statistik liegt <b>4–12 Punkte über dem Markt</b> (ab 15 Punkten verdächtig – wird nicht genommen). '
                 '✅ Stark = Value ab 10 %, 👍 Gut = Value 5–10 %. Spiele ohne Live-Statistik bekommen keinen Tipp. '
@@ -4114,6 +4212,9 @@ def tips_tab(bank):
     with st.expander("⚙️ Einstellungen", expanded=False):
         st.slider("Quote von – bis", 1.30, 4.00, (TIP_QMIN, TIP_QMAX), 0.05, key="tip_q")
         st.toggle("Alle Ligen", value=True, key="tip_alle")
+        st.toggle("📌 Markt-Tipps für Spiele ohne Statistik (Betano vs. Live-Pinnacle, ca. 2 Credits pro Liga alle 5 Min.)",
+                  value=bool(ODDS_KEY), key="tip_mkt", disabled=not ODDS_KEY,
+                  help=None if ODDS_KEY else "Braucht ODDS_API_KEY in den Streamlit-Secrets.")
     frag = getattr(st, "fragment", None)
     if auto and frag:
         frag(run_every=120)(tips_body)(bank)
